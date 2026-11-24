@@ -75,7 +75,7 @@ await wardx.flush()
 await wardx.shutdown()
 ```
 
-`WardxOptions` also takes `attributes`, `tracer`, `retainedPath`, and optional overrides for every value in [`SdkDefaults`](Sources/Wardx/Settings.swift), which match `packages/core/defaults.json`. Invalid options make `create` throw `WardxError`.
+`WardxOptions` also takes `attributes`, `tracer`, `retainedPath`, `configPath`, and optional overrides for every value in [`SdkDefaults`](Sources/Wardx/Settings.swift), which match `packages/core/defaults.json`. Invalid options make `create` throw `WardxError`.
 
 `create(_:)` starts a bootstrap sync immediately, then syncs every `syncIntervalMs` (15 s) with a jitter factor from 0.85 to 1.15. `create(_:transport:)` takes a custom `SyncTransport` and attaches no scheduler; its caller drives `flush()` and `shutdown()`. Each client creates its own `instanceId` and `sessionId`.
 
@@ -141,6 +141,8 @@ Handles are `Sendable` and safe to use from any thread or actor. Swift has no en
 ## Remote Config and experiments
 
 `identify(userId)` sets the default subject; a per-call `subjectId` overrides it and `identify(nil)` clears it. Use a stable account id, not the SDK `sessionId`.
+
+The last snapshot the server sent is saved to a file and applied on the next start, before the first sync, so a start without network reads the same values and experiments as the previous run. `create(_:)` stores the file at `Application Support/<bundle identifier>/wardx-config-<project>-<role>.json` unless `configPath` is set; with `create(_:transport:)`, set `configPath` to keep it. Without a saved snapshot, `config.get` returns the fallback until the first successful sync.
 
 ```swift
 wardx.identify(userId)

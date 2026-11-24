@@ -48,6 +48,7 @@ test('createWardx settings crash when tracer is not an object', () => {
   };
   assert.throws(() => resolveSettings({ ...base, tracer: 'console' }), /tracer must be an object/);
   assert.throws(() => resolveSettings({ ...base, tracer: [] }), /tracer must be an object/);
+  assert.throws(() => resolveSettings({ ...base, configPath: '' }), /configPath must be a non-empty string/);
   const settings = resolveSettings({ ...base, tracer: { measure() {} } });
   assert.equal(typeof settings.tracer.measure, 'function');
 });

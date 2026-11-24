@@ -41,11 +41,11 @@ to both .NET and Unity.
 https://github.com/clasen/Wardx.git?path=clients/csharp/Runtime
 ```
 
-Release `#v0.11.0` adds `RetainedCounter` and `RetainedDistinct`, which persist values until a sync delivers them; it works with server 0.13.0 or newer. `#v0.10.0` aligns timestamps to the server clock, cuts the Unity frame window at application pause, and adds `RetentionActivity(userId, channel)` and `Conversion(userId, goal)`; it needs server 0.13.0 or newer. `#v0.9.5` sends `client.os`, the detected operating system family, and needs server 0.11.0 or newer. `#v0.9.4` keeps each sync request within `MaxEnvelopeItems` rows and `MaxEnvelopeBytes`, sending pending frames across several requests when needed. `#v0.9.3` built snapshots and split frames on the thread pool on threaded runtimes, and moved sync accounting into `WardxCore` (`RecordSyncBytes`, `RecordSyncResult`, `RecordSyncError`, `RecordProcessRss`, `RecordConfigVersion`); wire format and metrics are unchanged. `#v0.9.2` added linear frame splitting, background envelope encoding on threaded runtimes, and coalesced pending flushes. In
+Release `#v0.13.0` saves the last Remote Config snapshot to a file and applies it on the next start, so a start without network keeps the previous values; set `ConfigPath` on .NET. `#v0.11.0` adds `RetainedCounter` and `RetainedDistinct`, which persist values until a sync delivers them; it works with server 0.13.0 or newer. `#v0.10.0` aligns timestamps to the server clock, cuts the Unity frame window at application pause, and adds `RetentionActivity(userId, channel)` and `Conversion(userId, goal)`; it needs server 0.13.0 or newer. `#v0.9.5` sends `client.os`, the detected operating system family, and needs server 0.11.0 or newer. `#v0.9.4` keeps each sync request within `MaxEnvelopeItems` rows and `MaxEnvelopeBytes`, sending pending frames across several requests when needed. `#v0.9.3` built snapshots and split frames on the thread pool on threaded runtimes, and moved sync accounting into `WardxCore` (`RecordSyncBytes`, `RecordSyncResult`, `RecordSyncError`, `RecordProcessRss`, `RecordConfigVersion`); wire format and metrics are unchanged. `#v0.9.2` added linear frame splitting, background envelope encoding on threaded runtimes, and coalesced pending flushes. In
 `Packages/manifest.json`:
 
 ```json
-"com.wardx.sdk": "https://github.com/clasen/Wardx.git?path=clients/csharp/Runtime#v0.11.0"
+"com.wardx.sdk": "https://github.com/clasen/Wardx.git?path=clients/csharp/Runtime#v0.13.0"
 ```
 
 **Unity (this checkout).** Package Manager → Add package from disk → `clients/csharp/Runtime/package.json`.
@@ -411,6 +411,8 @@ wardx.Experiment.Goal("session.duration", value: durationMs);
 Use `Identify` on a single-user process (Unity player, desktop). On a process that serves many users, pass `subjectId` on each call. Do not share one SDK instance's default there; it would mix users. Use a stable account id, not the SDK `sessionId`.
 
 With no subject, `Get` returns Remote Config and that call is not in an experiment. `Experiment.Goal` without a subject throws.
+
+The last snapshot the server sent is saved to a file and applied on the next start, before the first sync, so a start without network reads the same values and experiments as the previous run. Unity stores the file at `Application.persistentDataPath/wardx-config-<project>-<role>.json`; on .NET set `ConfigPath`. Without a saved snapshot, `Get` returns the fallback until the first successful sync.
 
 ```csharp
 wardx.Identify(userId);

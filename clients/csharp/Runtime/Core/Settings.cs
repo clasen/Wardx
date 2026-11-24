@@ -33,6 +33,7 @@ namespace Wardx
         public double[] HistogramBuckets;
         public string RetainedPath;
         public int? MaxRetainedSeries;
+        public string ConfigPath;
     }
 
     public sealed class Settings
@@ -65,6 +66,7 @@ namespace Wardx
         public double[] HistogramBuckets;
         public string RetainedPath;
         public int MaxRetainedSeries;
+        public string ConfigPath;
 
         public static Settings Resolve(WardxOptions options)
         {
@@ -119,7 +121,8 @@ namespace Wardx
                 HttpTimeoutMs = options.HttpTimeoutMs ?? SdkDefaults.HttpTimeoutMs,
                 HistogramBuckets = options.HistogramBuckets ?? SdkDefaults.HistogramBuckets,
                 RetainedPath = options.RetainedPath,
-                MaxRetainedSeries = options.MaxRetainedSeries ?? SdkDefaults.MaxRetainedSeries
+                MaxRetainedSeries = options.MaxRetainedSeries ?? SdkDefaults.MaxRetainedSeries,
+                ConfigPath = options.ConfigPath
             };
 
             if (settings.PrivacySalt.Length == 0)
@@ -129,6 +132,10 @@ namespace Wardx
             if (settings.RetainedPath != null && settings.RetainedPath.Length == 0)
             {
                 throw new ArgumentException("retainedPath must be a non-empty string");
+            }
+            if (settings.ConfigPath != null && settings.ConfigPath.Length == 0)
+            {
+                throw new ArgumentException("configPath must be a non-empty string");
             }
 
             AssertPositive(settings.AggregateIntervalMs, "aggregateIntervalMs");

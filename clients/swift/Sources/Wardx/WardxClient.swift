@@ -45,6 +45,7 @@ public final class WardxClient: @unchecked Sendable {
         }
         attributes = try Self.validateAttributes(settings.attributes ?? [:])
         core = WardxCore(settings: settings)
+        restoreConfig()
     }
 
     deinit {
@@ -60,6 +61,9 @@ public final class WardxClient: @unchecked Sendable {
         guard settings.enabled else { return try WardxClient(settings: settings, transport: nil, readRssBytes: { 0 }, sdk: .current) }
         if settings.retainedPath == nil {
             settings.retainedPath = Platform.defaultRetainedPath(project: settings.project, role: settings.role)
+        }
+        if settings.configPath == nil {
+            settings.configPath = Platform.defaultConfigPath(project: settings.project, role: settings.role)
         }
         let transport = try URLSessionTransport(
             endpoint: settings.endpoint,
@@ -456,13 +460,25 @@ public final class WardxClient: @unchecked Sendable {
         guard let text, !text.isEmpty, let json = try? JSON.parse(text), json["ok"] == .bool(true) else { return false }
         guard let serverTime = json["serverTime"]?.numberValue else { throw WardxError("sync response is missing serverTime") }
         core.alignClock(serverTime: Int64(serverTime), sentAt: sentAt, receivedAt: receivedAt)
-        let version = json["configVersion"]?.numberValue
-        if let version { core.recordConfigVersion(version) }
-        guard let config = json["config"]?.objectValue, let version else { return false }
+        if let version = json["configVersion"]?.numberValue { core.recordConfigVersion(version) }
+        guard try applyConfig(json) else { return false }
+        if let path = settings.configPath { ConfigCache.save(text, to: path) }
+        return true
+    }
+
+    /// Applies the config snapshot of a sync response; returns whether it carried one.
+    private func applyConfig(_ json: JSONValue) throws -> Bool {
+        guard let config = json["config"]?.objectValue, let version = json["configVersion"]?.numberValue else { return false }
         let experiments = (config["experiments"]?.arrayValue ?? []).compactMap(\.objectValue).map(ExperimentDefinition.init(wire:))
-        try core.applyConfig(version: Int(version), values: config["values"]?.objectValue ?? [:], experiments: experiments)
+        try core!.applyConfig(version: Int(version), values: config["values"]?.objectValue ?? [:], experiments: experiments)
         configContext = json["configContext"]?.stringValue
         return true
+    }
+
+    private func restoreConfig() {
+        guard let path = settings.configPath, let cached = ConfigCache.load(from: path) else { return }
+        // A cache the SDK cannot apply is ignored; the next sync replaces it.
+        if let json = try? JSON.parse(cached) { _ = try? applyConfig(json) }
     }
 
     private func traceSync(

@@ -215,6 +215,13 @@ namespace Wardx
                     "wardx-retained-" + settings.Project + "-" + settings.Role + ".json"
                 );
             }
+            if (settings.ConfigPath == null)
+            {
+                settings.ConfigPath = System.IO.Path.Combine(
+                    Application.persistentDataPath,
+                    "wardx-config-" + settings.Project + "-" + settings.Role + ".json"
+                );
+            }
             var transport = new UnityWebRequestTransport(hostBehaviour, settings.Endpoint, settings.ProjectKey, settings.HttpTimeoutMs);
             var client = new WardxClient(
                 settings,

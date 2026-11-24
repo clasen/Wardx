@@ -44,11 +44,20 @@ enum Platform {
 
     /// Default retained metrics file under Application Support, one per project and role.
     static func defaultRetainedPath(project: String, role: String) -> String {
+        supportPath("wardx-retained-\(project)-\(role).json")
+    }
+
+    /// Default Remote Config cache file under Application Support, one per project and role.
+    static func defaultConfigPath(project: String, role: String) -> String {
+        supportPath("wardx-config-\(project)-\(role).json")
+    }
+
+    private static func supportPath(_ name: String) -> String {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let owner = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
         return support
             .appendingPathComponent(owner, isDirectory: true)
-            .appendingPathComponent("wardx-retained-\(project)-\(role).json")
+            .appendingPathComponent(name)
             .path
     }
 }

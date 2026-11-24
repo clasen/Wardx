@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipEnvelope } from './compression/gzip.js';
+import { loadConfigCache, saveConfigCache } from './config/configCache.js';
 import { createHttpTransport } from './transport/HttpTransport.js';
 import { readProcessRssBytes } from './runtime/processMetrics.js';
 
@@ -47,6 +48,7 @@ export class WardxNode {
     };
     if (this._disabled) return;
     this._attributes = copyAttributes(settings.attributes === undefined ? {} : settings.attributes);
+    if (settings.configPath !== undefined) this._restoreConfig();
     this._transport = createHttpTransport(settings);
     this._stopped = false;
     this._shutdownPromise = null;
@@ -64,6 +66,17 @@ export class WardxNode {
     this._aggregateTimer.unref();
     this._scheduleSync();
     this._enqueueSync({ bootstrap: true });
+  }
+
+  _restoreConfig() {
+    const cached = loadConfigCache(this.settings.configPath);
+    if (cached === null || typeof cached !== 'object' || !cached.config) return;
+    try {
+      this._core.applyConfig(cached.configVersion, cached.config);
+      this._core.configContext = cached.configContext;
+    } catch {
+      // A cache the SDK cannot apply is ignored; the next sync replaces it.
+    }
   }
 
   retentionActivity(userId, options) {
@@ -259,6 +272,9 @@ export class WardxNode {
         this._core._alignClock(result.json.serverTime, sentAt, receivedAt);
       }
       this._core.applySyncResponse(result.json);
+      if (result.json?.config && this.settings.configPath !== undefined) {
+        saveConfigCache(this.settings.configPath, result.json);
+      }
       this._core.recordSyncResult({ ok: true, frames: jsons.length, ms });
       this._traceSync({
         ...trace(),

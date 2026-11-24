@@ -60,6 +60,9 @@ export function resolveSettings(options) {
   if (typeof settings.privacySalt !== 'string' || settings.privacySalt.length === 0) {
     throw new Error('privacySalt must be a non-empty string');
   }
+  if (settings.configPath !== undefined && (typeof settings.configPath !== 'string' || settings.configPath.length === 0)) {
+    throw new Error('configPath must be a non-empty string');
+  }
   assertPositiveNumber(settings, 'aggregateIntervalMs');
   assertPositiveNumber(settings, 'syncIntervalMs');
   assertPositiveNumber(settings, 'maxBufferedEvents');

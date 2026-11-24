@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { createServer } from 'node:net';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createConsoleTracer, createWardx } from '../src/index.js';
 import { FrameBuilder } from '@wardx/core';
 import { createIngestServer, listen } from '../../server/src/server.js';
@@ -131,6 +134,53 @@ test('sdk syncs frames and receives remote config', async () => {
       await wardx.shutdown();
     }
   });
+});
+
+test('remote config survives a restart without connectivity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wardx-config-'));
+  const configPath = join(dir, 'nested', 'config.json');
+  const settings = { projectKey: 'test-key', project: 'demo', role: 'client', appVersion: '1.0.0',
+    environment: 'test', privacySalt: 'test-salt', aggregateIntervalMs: 60_000, syncIntervalMs: 60_000,
+    httpTimeoutMs: 250, configPath };
+  try {
+    let context;
+    await withServer(async (server, endpoint) => {
+      const first = createWardx({ ...settings, endpoint });
+      assert.equal(first.config.get('message.delayMs', 3), 3);
+      await first.flush();
+      await first.shutdown();
+      context = server.wardx.sink.envelopes.at(-1).configContext;
+      assert.match(context, /^[0-9a-f]{16}$/);
+    });
+
+    const offline = createWardx({ ...settings, endpoint: 'http://127.0.0.1:9' });
+    try {
+      assert.equal(offline.config.get('message.delayMs', 3), 1000);
+      assert.deepEqual(await offline.flush(), { ok: false });
+      assert.equal(offline.config.get('message.delayMs', 3), 1000);
+    } finally {
+      await offline.shutdown();
+    }
+
+    await withServer(async (server, endpoint) => {
+      const online = createWardx({ ...settings, endpoint });
+      await online.flush();
+      await online.shutdown();
+      const bootstrap = server.wardx.sink.envelopes[0];
+      assert.equal(bootstrap.configVersion, 12);
+      assert.equal(bootstrap.configContext, context);
+    });
+
+    writeFileSync(configPath, '{"configVersion":12,"config":');
+    const corrupt = createWardx({ ...settings, endpoint: 'http://127.0.0.1:9' });
+    try {
+      assert.equal(corrupt.config.get('message.delayMs', 3), 3);
+    } finally {
+      await corrupt.shutdown();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('independent SDK workers merge overlapping distinct sketches at one server', async () => {

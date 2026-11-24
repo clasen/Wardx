@@ -20,6 +20,7 @@ namespace Wardx.Tests
             failed += Run("json", JsonTests.Run);
             failed += Run("sync", SyncTests.Run);
             failed += Run("retained", RetainedTests.Run);
+            failed += Run("configCache", ConfigCacheTests.Run);
             if (failed == 0) Console.WriteLine("all tests passed");
             else Console.WriteLine(failed + " group(s) failed");
             return failed == 0 ? 0 : 1;

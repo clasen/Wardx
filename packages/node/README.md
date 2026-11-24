@@ -100,7 +100,7 @@ When enabled, `createWardx` requires these keys:
 | `environment` | Environment name. |
 | `privacySalt` | Required stable, project-specific salt for one-way subject hashes. |
 
-Optional keys include `tracer` and overrides for centralized values in `@wardx/core` `defaults.json`. `maxFrameBytes` is at least `1024` and less than `maxEnvelopeBytes`; if the server lowers `maxItemsPerEnvelope` or `maxRequestBytes`, set `maxEnvelopeItems` and `maxEnvelopeBytes` to match; `experimentStateMaxSubjects` defaults to `100000` and bounds assignment/exposure state in this SDK instance. Missing or empty `privacySalt` is rejected; it is never derived from the project credential. `tracer` is a local diagnostic hook. It does not go over the wire.
+Optional keys include `tracer`, `configPath` and overrides for centralized values in `@wardx/core` `defaults.json`. `maxFrameBytes` is at least `1024` and less than `maxEnvelopeBytes`; if the server lowers `maxItemsPerEnvelope` or `maxRequestBytes`, set `maxEnvelopeItems` and `maxEnvelopeBytes` to match; `experimentStateMaxSubjects` defaults to `100000` and bounds assignment/exposure state in this SDK instance. Missing or empty `privacySalt` is rejected; it is never derived from the project credential. `tracer` is a local diagnostic hook. It does not go over the wire.
 
 The SDK starts a bootstrap sync immediately. The SDK then syncs on `syncIntervalMs` with jitter.
 
@@ -581,6 +581,8 @@ Pass an optional flat `attributes` object to `createWardx`, for example `attribu
 `wardx.setAttributes({ os: 'android', build: 120 })` replaces the entire attribute map with a copy. Use `{}` to clear it. The next successful sync resolves the new context; `await wardx.flush()` requests a sync now. Reads remain local and use the last snapshot until then. Attributes travel as client metadata; send only non-secret values.
 
 The SDK updates the snapshot when the project version or the resolved configuration changes. Every successful server response includes an opaque `configContext` token, which the SDK returns on subsequent syncs. The same contract applies with or without rules, allowing context changes to refresh values at the same `configVersion`. Until a successful sync, `config.get` returns the fallback or the last snapshot.
+
+Set `configPath` to a file path to keep the last snapshot across restarts. The SDK saves each snapshot the server sends and applies the saved one at startup, before the first sync, so a start without connectivity reads the same values and experiments as the previous run. Use one file per project and role. Without `configPath`, nothing is written to disk.
 
 ## Use case 10: Run an A/B experiment and record a goal
 

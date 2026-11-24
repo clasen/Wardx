@@ -58,6 +58,7 @@ namespace Wardx
             _sdk = sdk;
             _instanceId = Ids.Ulid();
             _sessionId = Ids.Ulid();
+            if (settings.ConfigPath != null) RestoreConfig();
         }
 
         internal void AttachScheduler(Action stopScheduler)
@@ -717,14 +718,33 @@ namespace Wardx
             {
                 _core.RecordConfigVersion(versionNode.NumberValue);
             }
+            if (ApplyConfig(json) && _settings.ConfigPath != null) ConfigCache.Save(_settings.ConfigPath, text);
+        }
+
+        bool ApplyConfig(JsonNode json)
+        {
+            var versionNode = json["configVersion"];
             var config = json["config"];
-            if (config != null && config.IsObject && versionNode != null)
+            if (config == null || !config.IsObject || versionNode == null || versionNode.Type != JsonNode.Kind.Number) return false;
+            var valuesNode = config["values"];
+            var values = valuesNode != null && valuesNode.IsObject ? valuesNode.ObjectNative() : new Dictionary<string, object>();
+            _core.ApplyConfig((int)versionNode.NumberValue, values, ParseExperiments(config["experiments"]));
+            _configContext = json["configContext"]?.StringValue;
+            return true;
+        }
+
+        void RestoreConfig()
+        {
+            var cached = ConfigCache.Load(_settings.ConfigPath);
+            if (cached == null) return;
+            try
             {
-                var valuesNode = config["values"];
-                var experimentsNode = config["experiments"];
-                var values = valuesNode != null && valuesNode.IsObject ? valuesNode.ObjectNative() : new Dictionary<string, object>();
-                _core.ApplyConfig((int)versionNode.NumberValue, values, ParseExperiments(experimentsNode));
-                _configContext = json["configContext"]?.StringValue;
+                var json = Json.Parse(cached);
+                if (json != null && json.IsObject) ApplyConfig(json);
+            }
+            catch (Exception error) when (error is FormatException || error is InvalidOperationException)
+            {
+                // A cache the SDK cannot apply is ignored; the next sync replaces it.
             }
         }
 

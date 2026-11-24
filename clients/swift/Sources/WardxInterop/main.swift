@@ -29,6 +29,8 @@ options.syncIntervalMs = 60_000
 options.httpTimeoutMs = 2_000
 options.retainedPath = FileManager.default.temporaryDirectory
     .appendingPathComponent("wardx-swift-interop-\(UUID().uuidString).json").path
+options.configPath = FileManager.default.temporaryDirectory
+    .appendingPathComponent("wardx-swift-interop-config-\(UUID().uuidString).json").path
 
 let client: WardxClient
 do {
@@ -62,4 +64,5 @@ client.event("interop.event", ["runtime": "swift"])
 client.experiment.goal("interop.goal", subjectId: "interop-subject", value: 2)
 await client.shutdown()
 try? FileManager.default.removeItem(atPath: options.retainedPath!)
+try? FileManager.default.removeItem(atPath: options.configPath!)
 print("{\"ok\":true,\"remote\":\"experiment\"}")

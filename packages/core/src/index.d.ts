@@ -89,6 +89,8 @@ export interface CreateWardxOptions extends Partial<SdkDefaults> {
   environment: string;
   privacySalt: string;
   tracer?: Tracer | null;
+  /** File that keeps the last Remote Config snapshot so it is applied on the next start, before the first sync. */
+  configPath?: string;
 }
 
 export interface CoreSettings extends SdkDefaults {
@@ -113,6 +115,7 @@ export interface ResolvedSettings extends SdkDefaults {
   environment: string;
   privacySalt: string;
   tracer?: Tracer | null;
+  configPath?: string;
 }
 
 export interface SubjectContext {

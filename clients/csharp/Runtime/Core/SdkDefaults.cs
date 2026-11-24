@@ -26,6 +26,6 @@ namespace Wardx
         // C# only: retained metrics have no Node counterpart.
         public const int MaxRetainedSeries = 64;
 
-        public const string Version = "0.11.0";
+        public const string Version = "0.13.0";
     }
 }

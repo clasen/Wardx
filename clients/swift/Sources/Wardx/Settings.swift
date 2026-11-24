@@ -22,7 +22,7 @@ public enum SdkDefaults {
     // Swift and C# only: retained metrics have no Node counterpart.
     public static let maxRetainedSeries = 64
 
-    public static let version = "0.1.0"
+    public static let version = "0.2.0"
 }
 
 public struct WardxError: Error, CustomStringConvertible, Equatable {
@@ -94,6 +94,7 @@ public struct WardxOptions: Sendable {
     public var histogramBuckets: [Double]?
     public var retainedPath: String?
     public var maxRetainedSeries: Int?
+    public var configPath: String?
 
     public init(
         enabled: Bool = true,
@@ -145,6 +146,7 @@ struct Settings: Sendable {
     var histogramBuckets = SdkDefaults.histogramBuckets
     var retainedPath: String?
     var maxRetainedSeries = SdkDefaults.maxRetainedSeries
+    var configPath: String?
 
     static func resolve(_ options: WardxOptions) throws -> Settings {
         guard options.enabled else { return Settings(enabled: false) }
@@ -192,9 +194,11 @@ struct Settings: Sendable {
         settings.histogramBuckets = options.histogramBuckets ?? settings.histogramBuckets
         settings.retainedPath = options.retainedPath
         settings.maxRetainedSeries = options.maxRetainedSeries ?? settings.maxRetainedSeries
+        settings.configPath = options.configPath
 
         if settings.privacySalt.isEmpty { throw WardxError("privacySalt must be a non-empty string") }
         if settings.retainedPath?.isEmpty == true { throw WardxError("retainedPath must be a non-empty string") }
+        if settings.configPath?.isEmpty == true { throw WardxError("configPath must be a non-empty string") }
         try assertPositive(settings.aggregateIntervalMs, "aggregateIntervalMs")
         try assertPositive(settings.syncIntervalMs, "syncIntervalMs")
         try assertPositive(settings.maxBufferedEvents, "maxBufferedEvents")

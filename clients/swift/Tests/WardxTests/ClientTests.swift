@@ -267,6 +267,40 @@ final class MisuseLog: @unchecked Sendable {
     }
 }
 
+struct ConfigCacheTests {
+    static let snapshot = "\"configVersion\":13,\"configContext\":\"eb73e4a74e3c94df\",\"config\":{\"values\":{\"feature.enabled\":true,\"ratio\":1.5},\"experiments\":[]}"
+
+    @Test func snapshotSurvivesOfflineRestart() async throws {
+        let path = temporaryPath("config.json")
+        let first = try WardxClient.create(testOptions { $0.configPath = path }, transport: MemoryTransport { _, _ in
+            MemoryTransport.ok(Self.snapshot)
+        })
+        #expect(first.config.get("feature.enabled", false) == false)
+        await first.flush()
+        await first.shutdown()
+
+        let offline = MemoryTransport { _, _ in SyncResult(ok: false, status: 503, text: nil) }
+        let second = try WardxClient.create(testOptions { $0.configPath = path }, transport: offline)
+        #expect(second.config.get("feature.enabled", false) == true)
+        #expect(second.config.get("ratio", 0.0) == 1.5)
+        await second.flush()
+        #expect(second.config.get("feature.enabled", false) == true)
+        let envelope = try parse(offline.jsons[0])
+        #expect(envelope["configVersion"] == .number(13))
+        #expect(envelope["configContext"] == .string("eb73e4a74e3c94df"))
+        second.stop()
+    }
+
+    @Test func unreadableCacheUsesFallback() async throws {
+        let path = temporaryPath("config.json")
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try Data("{\"configVersion\":13,\"config\":".utf8).write(to: URL(fileURLWithPath: path))
+        let client = try WardxClient.create(testOptions { $0.configPath = path }, transport: MemoryTransport())
+        #expect(client.config.get("feature.enabled", false) == false)
+        client.stop()
+    }
+}
+
 struct RetainedTests {
     @Test func failedSyncKeepsValuesUntilDelivered() async throws {
         let path = temporaryPath("retained.json")
