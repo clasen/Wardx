@@ -1,6 +1,6 @@
 # Wardx for Swift (macOS / iOS)
 
-Swift SDK for Wardx. It implements Protocol v1 over `POST /v1/sync`, JSON + gzip, and header `X-Wardx-Key`, and sends `sdk.name = wardx-swift`, `client.platform = swift`, and `client.os = macos` or `ios`. Treat Swift behavior as equivalent to Node and C# only where shared fixtures or the real HTTP interoperability test prove it.
+Swift SDK for Wardx. It implements Protocol v1 over `POST /v1/sync`, JSON + gzip, and header `X-Wardx-Key`, and sends `sdk.name = wardx-swift`, `client.platform = swift`, and `client.os = macos`, `ios` or `windows`. Treat Swift behavior as equivalent to Node and C# only where shared fixtures or the real HTTP interoperability test prove it.
 
 This SDK talks to that server. See [Wardx](https://github.com/clasen/Wardx). Architecture: [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md).
 
@@ -9,6 +9,8 @@ A measure call changes local memory only. Delivery is at-most-once. A failed syn
 **WARNING:** Apart from retained metrics, the SDK does not write a disk queue or retry the same frames.
 
 macOS 12 or iOS 15 and later, Swift 6 toolchain (Xcode 16 or later). No third-party dependencies.
+
+It also builds on Windows with the Swift toolchain. There the body goes as stored gzip, valid and no smaller, and nothing follows the app's lifecycle: call `flush()` or `shutdown()` yourself.
 
 ## Install
 

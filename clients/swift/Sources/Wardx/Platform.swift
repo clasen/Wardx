@@ -3,6 +3,8 @@ import Foundation
 import AppKit
 #elseif canImport(UIKit)
 import UIKit
+#elseif os(Windows)
+import WinSDK
 #endif
 
 struct SdkIdentity: Sendable {
@@ -26,12 +28,17 @@ enum Platform {
         return "watchos"
         #elseif os(visionOS)
         return "visionos"
+        #elseif os(Windows)
+        return "windows"
+        #elseif os(Linux)
+        return "linux"
         #else
         return "unknown"
         #endif
     }
 
     static func residentBytes() -> Double {
+        #if canImport(Darwin)
         var info = mach_task_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
         let status = withUnsafeMutablePointer(to: &info) {
@@ -40,6 +47,13 @@ enum Platform {
             }
         }
         return status == KERN_SUCCESS ? Double(info.resident_size) : 0
+        #elseif os(Windows)
+        var counters = PROCESS_MEMORY_COUNTERS()
+        let size = DWORD(MemoryLayout<PROCESS_MEMORY_COUNTERS>.size)
+        return K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, size) ? Double(counters.WorkingSetSize) : 0
+        #else
+        return 0
+        #endif
     }
 
     /// Default retained metrics file under Application Support, one per project and role.

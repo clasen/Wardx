@@ -1,5 +1,10 @@
+#if canImport(Compression)
 import Compression
+#endif
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 public struct SyncResult: Sendable {
     public let ok: Bool
@@ -68,7 +73,7 @@ public final class URLSessionTransport: SyncTransport {
 }
 
 enum Gzip {
-    /// RFC 1952 member: header, raw DEFLATE from the Compression framework, CRC-32, and size.
+    /// RFC 1952 member: header, raw DEFLATE, CRC-32, and size.
     static func compress(_ input: Data) throws -> Data {
         var output = Data([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff])
         output.append(try deflate(input))
@@ -85,11 +90,16 @@ enum Gzip {
             throw WardxError("unsupported gzip member")
         }
         let body = input.subdata(in: (input.startIndex + 10)..<(input.endIndex - 8))
-        return try process(body, COMPRESSION_STREAM_DECODE)
+        return try inflate(body)
     }
 
+    #if canImport(Compression)
     private static func deflate(_ input: Data) throws -> Data {
         try process(input, COMPRESSION_STREAM_ENCODE)
+    }
+
+    private static func inflate(_ input: Data) throws -> Data {
+        try process(input, COMPRESSION_STREAM_DECODE)
     }
 
     private static func process(_ input: Data, _ operation: compression_stream_operation) throws -> Data {
@@ -120,6 +130,41 @@ enum Gzip {
         }
         return output
     }
+    #else
+    private static let storedBlockBytes = 0xffff
+
+    /// Without the Compression framework the body goes as stored DEFLATE blocks, which any reader takes: no smaller.
+    private static func deflate(_ input: Data) throws -> Data {
+        var output = Data()
+        var offset = input.startIndex
+        repeat {
+            let count = min(storedBlockBytes, input.endIndex - offset)
+            let isLast = offset + count == input.endIndex
+            let length = UInt16(count)
+            output.append(contentsOf: [isLast ? 1 : 0, UInt8(length & 0xff), UInt8(length >> 8), UInt8(~length & 0xff), UInt8(~length >> 8)])
+            output.append(input[offset..<(offset + count)])
+            offset += count
+        } while offset < input.endIndex
+        return output
+    }
+
+    /// Reads back what `deflate` writes: stored blocks only.
+    private static func inflate(_ input: Data) throws -> Data {
+        var output = Data()
+        var offset = input.startIndex
+        while true {
+            guard input.endIndex - offset >= 5, input[offset] & 0b110 == 0 else { throw WardxError("unsupported DEFLATE block") }
+            let isLast = input[offset] & 1 == 1
+            let count = Int(input[offset + 1]) | Int(input[offset + 2]) << 8
+            guard count == ~(Int(input[offset + 3]) | Int(input[offset + 4]) << 8) & 0xffff, input.endIndex - offset - 5 >= count else {
+                throw WardxError("corrupt DEFLATE block")
+            }
+            output.append(input[(offset + 5)..<(offset + 5 + count)])
+            offset += 5 + count
+            if isLast { return output }
+        }
+    }
+    #endif
 
     private static let crcTable: [UInt32] = (0..<256).map { index in
         var value = UInt32(index)
