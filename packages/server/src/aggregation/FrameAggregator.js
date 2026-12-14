@@ -1,18 +1,8 @@
 import { estimateHllBody, mergeHllBodies, normalizeHllBody } from './HyperLogLog.js';
 
-function dimKey(dims) {
-  if (dims == null) return '';
-  const keys = Object.keys(dims);
-  keys.sort();
-  let out = '';
-  for (let i = 0; i < keys.length; i++) {
-    out += keys[i] + '=' + String(dims[keys[i]]) + '\n';
-  }
-  return out;
-}
-
 function seriesKey(role, name, dims) {
-  return role + '\0' + name + '\0' + dimKey(dims);
+  const dimensions = dims == null ? [] : Object.keys(dims).sort().map((key) => [key, dims[key]]);
+  return JSON.stringify([role, name, dimensions]);
 }
 
 function eventKey(role, name) {
@@ -756,7 +746,7 @@ export class FrameAggregator {
           stats[name] = { frames: 0, events: 0, logs: 0, complete: false };
         }
       }
-      const roleRow = role ? window.roleStats.get(role) : null;
+      const totals = role ? window.roleStats.get(role) : window;
       const complete = role
         ? stats[role]?.complete ?? true
         : Object.values(stats).every((row) => row.complete);
@@ -764,9 +754,9 @@ export class FrameAggregator {
         from: window.from,
         to: window.to,
         complete,
-        frames: roleRow ? roleRow.frames : window.frames,
-        events: roleRow ? roleRow.events : window.events,
-        logs: roleRow ? roleRow.logs : window.logs,
+        frames: totals?.frames ?? 0,
+        events: totals?.events ?? 0,
+        logs: totals?.logs ?? 0,
         roles: stats,
         counters: filterByRole(filterByName([...window.counters.values()], names), role),
         gauges: filterByRole(filterByName([...window.gauges.values()], names), role),

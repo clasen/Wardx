@@ -22,6 +22,7 @@ namespace Wardx
         readonly Action _onCardinalityDropped;
         MetricSnapshot _flight;
         bool _dirty;
+        bool _closed;
 
         public RetainedMetrics(Settings settings, Action onCardinalityDropped)
         {
@@ -65,6 +66,14 @@ namespace Wardx
             return true;
         }
 
+        internal bool HasPending => _pending.IsDirty();
+
+        public void Close()
+        {
+            SaveIfDirty();
+            _closed = true;
+        }
+
         public void SaveIfDirty()
         {
             if (_dirty) Save();
@@ -73,10 +82,25 @@ namespace Wardx
         /// <summary>Moves pending values into the flight, or returns null when nothing is pending or a flight is open.</summary>
         public MetricSnapshot BeginFlight()
         {
-            if (_flight != null || !_pending.IsDirty()) return null;
+            if (_closed || _flight != null || !HasPending) return null;
             _flight = _pending.SnapshotAndReset();
             Save();
             return _flight;
+        }
+
+        // Only the unacknowledged suffix can be restored after a restart.
+        public void SaveRemaining(List<Frame> frames, int start)
+        {
+            var counters = new List<CounterSample>();
+            var distincts = new List<DistinctSample>();
+            for (var i = start; i < frames.Count; i++)
+            {
+                foreach (var row in frames[i].Counters)
+                    if (row.Name != Protocol.Internal.FrameRowsDropped) counters.Add(row);
+                distincts.AddRange(frames[i].Distincts);
+            }
+            _flight = new MetricSnapshot(counters, new List<GaugeSample>(), new List<HistogramSample>(), distincts);
+            Save();
         }
 
         public void CommitFlight()
@@ -109,6 +133,8 @@ namespace Wardx
 
         void Save()
         {
+            // A replacement client may own the file while this flight finishes.
+            if (_closed) return;
             _dirty = false;
             var state = new Dictionary<string, object>
             {

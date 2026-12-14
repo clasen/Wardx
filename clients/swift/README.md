@@ -179,7 +179,9 @@ Measurement calls never throw. An invalid call (empty name, non-finite value, in
 | Resume | wake | app returns to foreground |
 | Stop without a final flush | app terminates | app terminates |
 
-`flush()` sends pending frames and keeps scheduling. `shutdown()` stops scheduling, sends pending frames, and closes the transport; concurrent callers await the same shutdown. `stop()` saves retained values and stops without flushing. Termination does not guarantee final delivery: on macOS, await `shutdown()` from `applicationShouldTerminate(_:)` if the last window matters.
+`await client.flush()` returns a `Bool` and keeps scheduling. The result is `false` if the sync fails, the server does not acknowledge delivery, or the client reports dropped data since the previous flush. Concurrent callers sharing a pending flush receive the same result. A disabled client returns `true`.
+
+`shutdown()` stops scheduling, sends pending frames, and closes the transport. Concurrent callers await the same shutdown. `stop()` saves retained values and stops without flushing. On macOS, await `shutdown()` from `applicationShouldTerminate(_:)` if the last window matters.
 
 ## Trace instrumentation locally
 

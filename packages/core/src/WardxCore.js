@@ -23,6 +23,10 @@ export class WardxCore {
     this._tracer = settings.tracer ?? null;
     this._wrappers = this._tracer ? new WeakMap() : null;
     this.internal = new InternalMetrics();
+    // A cached rejected handle still signals loss in each window where it is used.
+    const internal = this.internal;
+    const dropped = () => { internal.cardinalityDropped ||= 1; };
+    this._rejected = { inc: dropped, add: dropped, set: dropped, observe: dropped };
     this.metrics = new MetricsRegistry({
       maxSeriesPerMetric: settings.maxSeriesPerMetric,
       maxDimensionKeys: settings.maxDimensionKeys,
@@ -36,19 +40,23 @@ export class WardxCore {
     this.events = new EventBuffer(settings.maxBufferedEvents);
     this.logs = new LogBuffer(settings.maxBufferedLogs);
     this.configStore = new ConfigStore();
+    this._assignments = new WeakMap();
+    this._snapshotEvents = [];
     this.experiments = new ExperimentResolver({
       privacySalt: settings.privacySalt,
       stateMaxSubjects: settings.experimentStateMaxSubjects,
-      onExposure: (payload) => {
-        this.event('experiment.exposure', payload);
-      }
+      onExposure: (payload) => this._pushEvent(
+        'experiment.exposure', payload, this.experiments._assignmentForExposure(payload)
+      )
     });
     this.seq = 0;
-    // Monotonic count of events and frames this instance failed to deliver:
-    // buffer and frame drops, pending-frame overflow and failed syncs.
-    this._deliveryLosses = 0;
+    // Snapshots can finish while the previous batch is still in flight.
+    this._pendingLoss = false;
+    this._deliveryLost = false;
+    this._sealedDrops = 0;
     this.pendingFrames = [];
     this._frameJsons = new WeakMap();
+    this._frameExperiments = new WeakMap();
     this.windowStart = Date.now();
     this._clockOffsetMs = null;
     this._subjectId = null;
@@ -86,20 +94,24 @@ export class WardxCore {
   }
 
   timer(name, dims) {
-    if (this._tracer === null) return this.metrics.timer(name, dims);
+    const histogram = this._tracer === null ? this.histogram(name, dims) : null;
     return startTimer((duration, endDims) => {
+      if (histogram && !endDims) return histogram.observe(duration);
       const merged = endDims ? { ...(dims || {}), ...endDims } : dims;
       this.histogram(name, merged).observe(duration);
     });
   }
 
   event(name, attrs) {
+    this._pushEvent(name, attrs);
+  }
+
+  _pushEvent(name, attrs, assignment) {
     const dropped = !this.events.push(name, attrs);
-    if (dropped) {
-      this.internal.eventsDropped += 1;
-      this._deliveryLosses += 1;
-    }
+    if (dropped) this.internal.eventsDropped += 1;
+    else if (assignment) this._assignments.set(this.events.buf.at(-1)[2], assignment);
     emit(this._tracer, 'event', { name, attrs: attrs ?? null, dropped });
+    return !dropped;
   }
 
   _log(level, message, attrs) {
@@ -109,8 +121,8 @@ export class WardxCore {
   }
 
   _wrap(series, noopSentinel, factory) {
+    if (series === noopSentinel) return this._tracer === null ? this._rejected : factory(this._rejected, true);
     if (this._tracer === null) return series;
-    if (series === noopSentinel) return factory(series, true);
     let wrapped = this._wrappers.get(series);
     if (wrapped) return wrapped;
     wrapped = factory(series, false);
@@ -202,7 +214,7 @@ export class WardxCore {
       experiments: [{ experiment: assignment.experiment, variant: assignment.variant }]
     };
     if (context && context.value !== undefined) payload.value = context.value;
-    this.event('experiment.goal', payload);
+    this._pushEvent('experiment.goal', payload, assignment);
   }
 
   applyConfig(version, config) {
@@ -211,8 +223,31 @@ export class WardxCore {
       values: config.values,
       experiments: config.experiments
     });
+    const previous = this.experiments.activeFingerprints;
     this.experiments.applySnapshot(this.configStore.experiments);
+    // A cached assignment can become obsolete before the first frame is captured.
+    if (previous.size && this.events.length) {
+      const before = this.events.length;
+      this.events.buf = this._currentEvents(this.events.buf, previous);
+      this.internal.eventsDropped += before - this.events.length;
+    }
     this.internal.configVersion = version;
+  }
+
+  _currentEvents(events, previous) {
+    const active = this.experiments.activeFingerprints;
+    return events.filter(([, name, attrs]) => {
+      if (name === 'experiment.goal' && this._assignments.get(attrs)?.exposed === false) return false;
+      const id = name === 'experiment.exposure' ? attrs?.experiment
+        : name === 'experiment.goal' ? attrs?.experiments?.[0]?.experiment : undefined;
+      return !previous.has(id) || previous.get(id) === active.get(id);
+    });
+  }
+
+  _hasUnsentData() {
+    return this.pendingFrames.length > 0 || this._pendingLoss || this.events.length > 0 ||
+      this.logs.length > 0 || this.metrics.isDirty() || this.internal.eventsDropped > 0 ||
+      this.internal.logsDropped > 0 || this.internal.cardinalityDropped > 0;
   }
 
   _hasActivity() {
@@ -225,26 +260,29 @@ export class WardxCore {
   }
 
   snapshotFrame() {
+    const experiments = this.experiments.activeFingerprints;
     const frame = this._captureFrame();
     const batch = FrameBuilder.splitToMaxBytes(frame, this.settings.maxFrameBytes, this.settings.maxEnvelopeItems);
-    this._acceptFrameBatch(batch);
+    this._acceptFrameBatch(batch, experiments);
     return batch;
   }
 
-  async _snapshotIfDirtyAsync() {
+  async _snapshotIfDirtyAsync(envelopeBytes = 0) {
     if (!this._hasActivity()) return null;
+    const experiments = this.experiments.activeFingerprints;
     const frame = this._captureFrame();
     const steps = FrameBuilder._splitToMaxBytesSteps(
       frame,
       this.settings.maxFrameBytes,
-      this.settings.maxEnvelopeItems
+      this.settings.maxEnvelopeItems,
+      this.settings.maxEnvelopeBytes - envelopeBytes
     );
     let result;
     do {
       await setImmediate();
       result = steps.next();
     } while (!result.done);
-    this._acceptFrameBatch(result.value);
+    this._acceptFrameBatch(result.value, experiments);
     return result.value;
   }
 
@@ -264,8 +302,13 @@ export class WardxCore {
     this.internal.logsBuffered = this.logs.length;
     const metrics = this.metrics.snapshotAndReset();
     const events = this.events.swap();
+    this._snapshotEvents = events;
     const logs = this.logs.swap();
     const internal = this.internal.snapshotAndReset();
+    this._pendingLoss ||= internal.eventsDropped > 0 || internal.logsDropped > 0 || internal.cardinalityDropped > 0;
+    // The sending flush already reported these drops.
+    internal.eventsDropped += this._sealedDrops;
+    this._sealedDrops = 0;
     const frame = FrameBuilder.build({
       seq: this.seq + 1,
       from,
@@ -279,22 +322,40 @@ export class WardxCore {
     return frame;
   }
 
-  _acceptFrameBatch(batch) {
+  _invalidateExposures(events) {
+    for (const [, name, attrs] of events) {
+      if (name !== 'experiment.exposure') continue;
+      const assignment = this._assignments.get(attrs);
+      if (assignment) assignment.exposed = false;
+    }
+  }
+
+  _loseFrames(frames, start, end = frames.length) {
+    for (let i = start; i < end; i++) this._invalidateExposures(frames[i].events);
+  }
+
+  _acceptFrameBatch(batch, experiments) {
     if (batch.frames[0].seq !== this.seq + 1) {
       throw new Error('snapshots must be completed in sequence');
     }
+    if (batch.droppedEvents) {
+      const kept = new Set(batch.frames.flatMap((frame) => frame.events));
+      this._invalidateExposures(this._snapshotEvents.filter((row) => !kept.has(row)));
+    }
+    this._snapshotEvents = [];
     this.seq = batch.frames.at(-1).seq;
     const capacity = this.settings.maxPendingFrames;
     const overflow = Math.max(0, this.pendingFrames.length + batch.frames.length - capacity);
     if (overflow > 0) {
-      this.pendingFrames.splice(0, Math.min(overflow, this.pendingFrames.length));
+      this._loseFrames(this.pendingFrames.splice(0, overflow), 0);
+      if (batch.frames.length > capacity) this._loseFrames(batch.frames, 0, batch.frames.length - capacity);
       this.internal.framesFailed += overflow;
-      this._deliveryLosses += overflow;
     }
-    this._deliveryLosses += batch.droppedEvents ?? 0;
+    this._pendingLoss ||= overflow > 0 || batch.droppedRows > 0;
     for (let i = Math.max(0, batch.frames.length - capacity); i < batch.frames.length; i++) {
       this.pendingFrames.push(batch.frames[i]);
       this._frameJsons.set(batch.frames[i], batch.jsons[i]);
+      if (experiments.size && batch.frames[i].events.length) this._frameExperiments.set(batch.frames[i], experiments);
     }
     for (let i = 0; i < batch.frames.length; i++) {
       const physical = batch.frames[i];
@@ -316,6 +377,8 @@ export class WardxCore {
   }
 
   _takePendingBatch() {
+    this._deliveryLost ||= this._pendingLoss;
+    this._pendingLoss = false;
     const frames = this.takePendingFrames();
     const jsons = frames.map((frame) => {
       const json = this._frameJsons.get(frame);
@@ -325,6 +388,22 @@ export class WardxCore {
     return { frames, jsons };
   }
 
+  // Each response can invalidate evidence in the remaining envelopes. Only edit the
+  // sealed JSON so user payloads are never evaluated a second time.
+  _currentFrameJson(frame, json) {
+    const previous = this._frameExperiments.get(frame);
+    if (!previous) return json;
+    const events = this._currentEvents(frame.events, previous);
+    const dropped = frame.events.length - events.length;
+    if (!dropped) return json;
+    this._sealedDrops += dropped;
+    this._deliveryLost = true;
+    const kept = new Set(events);
+    const sealed = JSON.parse(json);
+    sealed.events = sealed.events.filter((_, i) => kept.has(frame.events[i]));
+    return JSON.stringify(sealed);
+  }
+
   _envelopeEnd(batch, start, baseBytes) {
     let end = start;
     let items = 0;
@@ -332,7 +411,7 @@ export class WardxCore {
     while (end < batch.frames.length) {
       const nextItems = items + FrameBuilder.rowCount(batch.frames[end]);
       const nextBytes = bytes + Buffer.byteLength(batch.jsons[end], 'utf8') + (end > start ? 1 : 0);
-      if (end > start && (nextItems > this.settings.maxEnvelopeItems || nextBytes > this.settings.maxEnvelopeBytes)) {
+      if (nextItems > this.settings.maxEnvelopeItems || nextBytes > this.settings.maxEnvelopeBytes) {
         break;
       }
       items = nextItems;
@@ -382,12 +461,25 @@ export class WardxCore {
     // An envelope without frames, like the one that learns the server clock,
     // still counts as a failed sync but lost no data.
     this.internal.framesFailed += Math.max(frames, 1);
-    this._deliveryLosses += frames;
+    this._deliveryLost ||= frames > 0;
+  }
+
+  _recordSnapshotError() {
+    this._invalidateExposures(this._snapshotEvents);
+    this._snapshotEvents = [];
+    this.internal.framesFailed += 1;
+    this._pendingLoss = true;
   }
 
   recordSyncError() {
     this.internal.framesFailed += 1;
-    this._deliveryLosses += 1;
+    this._deliveryLost = true;
+  }
+
+  _takeDeliveryLoss(preserve = false) {
+    const lost = this._deliveryLost;
+    if (!preserve) this._deliveryLost = false;
+    return lost;
   }
 
   applySyncResponse(response) {

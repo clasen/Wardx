@@ -116,13 +116,13 @@ final class ExperimentAssignment {
 final class ExperimentResolver {
     private let privacySalt: String
     private let stateMaxSubjects: Int
-    private let onExposure: ([String: JSONValue]) -> Void
+    private let onExposure: ([String: JSONValue], ExperimentAssignment) -> Bool
     private var stateBySubject: [String: (order: Int, assignments: [String: ExperimentAssignment])] = [:]
     private var order: [(subject: String, order: Int)] = []
     private var orderHead = 0
     private var nextOrder = 0
 
-    init(privacySalt: String, stateMaxSubjects: Int, onExposure: @escaping ([String: JSONValue]) -> Void) {
+    init(privacySalt: String, stateMaxSubjects: Int, onExposure: @escaping ([String: JSONValue], ExperimentAssignment) -> Bool) {
         self.privacySalt = privacySalt
         self.stateMaxSubjects = stateMaxSubjects
         self.onExposure = onExposure
@@ -142,7 +142,7 @@ final class ExperimentResolver {
             order.append((subject, nextOrder))
             nextOrder += 1
         }
-        if let known = stateBySubject[subject]!.assignments[experiment.id] { return known }
+        if let known = stateBySubject[subject]!.assignments[experiment.id], known.exposed { return known }
         let assignment = ExperimentAssignment(
             experiment: experiment.id,
             variant: variant.key,
@@ -178,9 +178,12 @@ final class ExperimentResolver {
         return match
     }
 
+    private(set) var activeFingerprints: [String: String] = [:]
+
     func applySnapshot(_ experiments: [ExperimentDefinition]) {
         var active: [String: String] = [:]
         for experiment in experiments where experiment.enabled { active[experiment.id] = experiment.fingerprint }
+        activeFingerprints = active
         for (subject, state) in stateBySubject {
             let kept = state.assignments.filter { active[$0.key] == $0.value.fingerprint }
             stateBySubject[subject] = kept.isEmpty ? nil : (state.order, kept)
@@ -191,12 +194,11 @@ final class ExperimentResolver {
 
     private func expose(_ assignment: ExperimentAssignment, subjectId: String) {
         if assignment.exposed { return }
-        assignment.exposed = true
-        onExposure([
+        assignment.exposed = onExposure([
             "experiment": .string(assignment.experiment),
             "variant": .string(assignment.variant),
             "subject": .string(hashSubject(subjectId))
-        ])
+        ], assignment)
     }
 
     /// Skips queue entries whose subject was removed or re-added since they were queued.

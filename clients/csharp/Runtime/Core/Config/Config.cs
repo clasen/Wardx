@@ -100,13 +100,16 @@ namespace Wardx
     public sealed class ExperimentResolver
     {
         readonly string _privacySalt;
-        readonly Action<Dictionary<string, object>> _onExposure;
+        readonly Func<Dictionary<string, object>, ExperimentAssignment, bool> _onExposure;
         readonly int _stateMaxSubjects;
         readonly Dictionary<string, ExperimentSubjectState> _stateBySubject =
             new Dictionary<string, ExperimentSubjectState>();
         readonly LinkedList<string> _subjectOrder = new LinkedList<string>();
 
         public ExperimentResolver(string privacySalt, int stateMaxSubjects, Action<Dictionary<string, object>> onExposure)
+            : this(privacySalt, stateMaxSubjects, (payload, _) => { onExposure(payload); return true; }) { }
+
+        internal ExperimentResolver(string privacySalt, int stateMaxSubjects, Func<Dictionary<string, object>, ExperimentAssignment, bool> onExposure)
         {
             _privacySalt = privacySalt;
             _stateMaxSubjects = stateMaxSubjects;
@@ -137,7 +140,7 @@ namespace Wardx
                 state.OrderNode = _subjectOrder.AddLast(subject);
                 _stateBySubject[subject] = state;
             }
-            if (state.Assignments.TryGetValue(experiment.Id, out var known)) return known;
+            if (state.Assignments.TryGetValue(experiment.Id, out var known) && known.Exposed) return known;
             var assignment = new ExperimentAssignment
             {
                 Experiment = experiment.Id,
@@ -196,6 +199,8 @@ namespace Wardx
             return match;
         }
 
+        internal Dictionary<string, string> ActiveFingerprints { get; private set; } = new Dictionary<string, string>();
+
         public void ApplySnapshot(IReadOnlyList<ExperimentDefinition> experiments)
         {
             var active = new Dictionary<string, string>();
@@ -203,6 +208,7 @@ namespace Wardx
             {
                 if (experiment.Enabled) active[experiment.Id] = ExperimentFingerprint(experiment);
             }
+            ActiveFingerprints = active;
             var emptySubjects = new List<string>();
             foreach (var pair in _stateBySubject)
             {
@@ -231,12 +237,13 @@ namespace Wardx
             if (assignment.Exposed) return;
             assignment.Exposed = true;
             var hashed = HashSubject(subjectId);
-            _onExposure(new Dictionary<string, object>
+            var accepted = _onExposure(new Dictionary<string, object>
             {
                 ["experiment"] = assignment.Experiment,
                 ["variant"] = assignment.Variant,
                 ["subject"] = hashed
-            });
+            }, assignment);
+            if (!accepted) assignment.Exposed = false;
         }
 
         static string ExperimentFingerprint(ExperimentDefinition experiment)
@@ -287,10 +294,11 @@ namespace Wardx
                     );
                 }
             }
+            var byKey = Wardx.Experiments.IndexByKey(experiments);
             Version = version;
             Values = values ?? new Dictionary<string, object>();
             Experiments = experiments;
-            ExperimentsByKey = Wardx.Experiments.IndexByKey(Experiments);
+            ExperimentsByKey = byKey;
         }
 
         public bool Has(string key)

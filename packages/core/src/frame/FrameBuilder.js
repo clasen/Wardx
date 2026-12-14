@@ -101,13 +101,14 @@ export class FrameBuilder {
     return result.value;
   }
 
-  static *_splitToMaxBytesSteps(frame, maxFrameBytes, maxFrameRows) {
+  static *_splitToMaxBytesSteps(frame, maxFrameBytes, maxFrameRows, availableBytes = maxFrameBytes) {
     if (!Number.isInteger(maxFrameBytes) || maxFrameBytes < 1024) {
       throw new Error('maxFrameBytes must be an integer at least 1024');
     }
     if (!Number.isInteger(maxFrameRows) || maxFrameRows < 1) {
       throw new Error('maxFrameRows must be an integer at least 1');
     }
+    const frameLimit = Math.min(maxFrameBytes, availableBytes);
     const frames = [];
     const jsons = [];
     const dropped = {
@@ -124,7 +125,7 @@ export class FrameBuilder {
 
     const finishCurrent = () => {
       const measured = measure(current);
-      if (measured.bytes > maxFrameBytes) {
+      if (measured.bytes > frameLimit) {
         throw new Error('frame splitter produced an oversized frame');
       }
       frames.push(current);
@@ -140,7 +141,7 @@ export class FrameBuilder {
       // The first distinct row also introduces the optional JSON property.
       const addedBytes = rowBytes + (rows?.length ? 1 : 0) +
         (kind === 'distincts' && !rows ? ',"distincts":[]'.length : 0);
-      if (currentBytes + addedBytes > maxFrameBytes || rowCount(current) >= maxFrameRows) return false;
+      if (currentBytes + addedBytes > frameLimit || rowCount(current) >= maxFrameRows) return false;
       if (rows) rows.push(row);
       else parent[kind] = [row];
       currentBytes += addedBytes;

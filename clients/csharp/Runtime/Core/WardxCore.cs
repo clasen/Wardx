@@ -7,6 +7,7 @@ namespace Wardx
     {
         readonly Settings _settings;
         readonly ITracer _tracer;
+        readonly RejectedMetric _rejected;
         readonly Dictionary<object, object> _wrappers;
         readonly MetricsRegistry _metrics;
         readonly EventBuffer _events;
@@ -14,7 +15,13 @@ namespace Wardx
         readonly ExperimentResolver _experiments;
         readonly RetainedMetrics _retained;
         int _seq;
-        bool _snapshotOpen;
+        Dictionary<string, string> _snapshotExperiments;
+        int _sealedDrops;
+        List<EventSample> _snapshotEvents;
+        // A snapshot can finish while an older batch is still being sent.
+        bool _pendingLoss;
+        bool _deliveryLost;
+
         List<Frame> _pendingFrames = new List<Frame>();
         long _windowStart;
         long? _suspendedAt;
@@ -29,10 +36,13 @@ namespace Wardx
 
         internal ExperimentResolver ExperimentResolver => _experiments;
 
-        public WardxCore(Settings settings)
+        public WardxCore(Settings settings) : this(settings, settings.Tracer) { }
+
+        internal WardxCore(Settings settings, ITracer tracer)
         {
             _settings = settings;
-            _tracer = settings.Tracer;
+            _tracer = tracer;
+            _rejected = new RejectedMetric(Internal);
             _wrappers = _tracer != null ? new Dictionary<object, object>() : null;
             _metrics = new MetricsRegistry(
                 settings.MaxSeriesPerMetric,
@@ -44,10 +54,8 @@ namespace Wardx
             );
             _events = new EventBuffer(settings.MaxBufferedEvents);
             _logs = new LogBuffer(settings.MaxBufferedLogs);
-            _experiments = new ExperimentResolver(settings.PrivacySalt, settings.ExperimentStateMaxSubjects, payload =>
-            {
-                Event("experiment.exposure", payload);
-            });
+            _experiments = new ExperimentResolver(settings.PrivacySalt, settings.ExperimentStateMaxSubjects, (payload, assignment) =>
+                PushOwnedEvent("experiment.exposure", payload, assignment));
             if (settings.RetainedPath != null)
             {
                 _retained = new RetainedMetrics(settings, () => { Internal.CardinalityDropped += 1; });
@@ -107,7 +115,8 @@ namespace Wardx
 
         public ICounter RetainedCounter(string name, IReadOnlyDictionary<string, object> dims = null)
         {
-            return Retained().Counter(name, dims);
+            var series = Retained().Counter(name, dims);
+            return ReferenceEquals(series, NoopCounter.Instance) ? _rejected : series;
         }
 
         public IDistinct RetainedDistinct<TName>(TName name, IReadOnlyDictionary<string, object> dims = null) where TName : struct, Enum
@@ -117,7 +126,8 @@ namespace Wardx
 
         public IDistinct RetainedDistinct(string name, IReadOnlyDictionary<string, object> dims = null)
         {
-            return Retained().Distinct(name, dims);
+            var series = Retained().Distinct(name, dims);
+            return ReferenceEquals(series, NoopDistinct.Instance) ? _rejected : series;
         }
 
         RetainedMetrics Retained()
@@ -132,12 +142,13 @@ namespace Wardx
 
         public TimerToken Timer(string name, IReadOnlyDictionary<string, object> dims = null)
         {
-            if (_tracer == null) return _metrics.Timer(name, dims);
+            var histogram = _tracer == null ? Histogram(name, dims) : null;
             var start = System.Diagnostics.Stopwatch.GetTimestamp();
             return new TimerToken(endDims =>
             {
                 var duration = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Histogram(name, Dimensions.Merge(dims, endDims)).Observe(duration);
+                if (histogram != null && endDims == null) histogram.Observe(duration);
+                else Histogram(name, Dimensions.Merge(dims, endDims)).Observe(duration);
             });
         }
 
@@ -148,16 +159,29 @@ namespace Wardx
 
         public void Event(string name, IReadOnlyDictionary<string, object> attrs = null)
         {
-            var dropped = !_events.Push(name, attrs);
+            PushOwnedEvent(name, BufferedAttributes.Copy(attrs));
+        }
+
+        internal bool PushOwnedEvent(string name, IReadOnlyDictionary<string, object> attrs, ExperimentAssignment assignment = null)
+        {
+            var dropped = !_events.PushOwned(name, attrs, assignment);
             if (dropped) Internal.EventsDropped += 1;
-            TracerEmit.Event(_tracer, new EventRecord { Name = name, Attrs = attrs, Dropped = dropped });
+            if (_tracer != null)
+                TracerEmit.Event(_tracer, new EventRecord { Name = name, Attrs = BufferedAttributes.Copy(attrs), Dropped = dropped });
+            return !dropped;
         }
 
         internal void WriteLog(string level, string message, IReadOnlyDictionary<string, object> attrs)
         {
-            var dropped = !_logs.Push(level, message, attrs);
+            WriteOwnedLog(level, message, BufferedAttributes.Copy(attrs));
+        }
+
+        internal void WriteOwnedLog(string level, string message, IReadOnlyDictionary<string, object> attrs)
+        {
+            var dropped = !_logs.PushOwned(level, message, attrs);
             if (dropped) Internal.LogsDropped += 1;
-            TracerEmit.Log(_tracer, new LogRecord { Level = level, Message = message, Attrs = attrs, Dropped = dropped });
+            if (_tracer != null)
+                TracerEmit.Log(_tracer, new LogRecord { Level = level, Message = message, Attrs = BufferedAttributes.Copy(attrs), Dropped = dropped });
         }
 
         // Retention channels and conversion goals are low-cardinality labels.
@@ -172,7 +196,7 @@ namespace Wardx
                     throw new ArgumentException("retentionActivity channel must match " + RetentionLabelPattern);
                 attrs["channel"] = channel;
             }
-            Event("retention.activity", attrs);
+            PushOwnedEvent("retention.activity", attrs);
         }
 
         public void Conversion(string userId, string goal)
@@ -181,7 +205,7 @@ namespace Wardx
             if (!IsRetentionLabel(goal))
                 throw new ArgumentException("conversion goal must match " + RetentionLabelPattern);
             attrs["goal"] = goal;
-            Event("retention.conversion", attrs);
+            PushOwnedEvent("retention.conversion", attrs);
         }
 
         Dictionary<string, object> RetentionIdentity(string method, string userId)
@@ -271,15 +295,49 @@ namespace Wardx
                 ["experiments"] = AssignmentWire(assignment)
             };
             if (value != null) payload["value"] = value;
-            Event("experiment.goal", payload);
+            PushOwnedEvent("experiment.goal", BufferedAttributes.Copy(payload), assignment);
         }
 
         public void ApplyConfig(int version, Dictionary<string, object> values, List<ExperimentDefinition> experiments)
         {
             ConfigStore.ApplySnapshot(version, values, experiments);
+            var previous = _experiments.ActiveFingerprints;
             _experiments.ApplySnapshot(ConfigStore.Experiments);
+            if (previous.Count > 0 && _events.Length > 0)
+            {
+                Internal.EventsDropped += _events.RemoveWhere(row => IsObsolete(row, previous));
+            }
             Internal.ConfigVersion = version;
         }
+
+        bool IsObsolete(EventSample row, Dictionary<string, string> previous)
+        {
+            if (row.Assignment?.Exposed == false) return true;
+            var attrs = row.Attrs;
+            if (attrs == null) return false;
+            if (row.Name == "experiment.goal" && attrs.TryGetValue("experiments", out var assignments)
+                && assignments is List<object> list && list.Count == 1
+                && list[0] is IReadOnlyDictionary<string, object> assignment) attrs = assignment;
+            else if (row.Name != "experiment.exposure") return false;
+            return attrs.TryGetValue("experiment", out var value) && value is string id
+                && previous.TryGetValue(id, out var fingerprint)
+                && (!_experiments.ActiveFingerprints.TryGetValue(id, out var current) || current != fingerprint);
+        }
+
+        internal void FilterSealedEvents(Frame frame)
+        {
+            var previous = frame.ExperimentFingerprints;
+            if (previous == null) return;
+            var dropped = frame.Events.RemoveAll(row => IsObsolete(row, previous));
+            _sealedDrops += dropped;
+            _deliveryLost |= dropped > 0;
+        }
+
+        internal bool HasPendingRetained => _retained?.HasPending == true;
+
+        internal bool HasUnsentData => _pendingFrames.Count > 0 || _pendingLoss || _events.Length > 0
+            || _logs.Length > 0 || _metrics.IsDirty() || Internal.EventsDropped > 0 || Internal.LogsDropped > 0
+            || Internal.CardinalityDropped > 0 || HasPendingRetained;
 
         bool HasActivity() => _metrics.IsDirty() || _events.Length > 0 || _logs.Length > 0 || Internal.HasCounterActivity();
 
@@ -340,32 +398,66 @@ namespace Wardx
             var events = _events.Swap();
             var logs = _logs.Swap();
             var internalSnap = Internal.SnapshotAndReset();
+            _pendingLoss |= internalSnap.EventsDropped > 0 || internalSnap.LogsDropped > 0 || internalSnap.CardinalityDropped > 0;
+            // The sending flush already reported these drops.
+            internalSnap.EventsDropped += _sealedDrops;
+            _sealedDrops = 0;
             var frame = FrameBuilder.Build(_seq + 1, from, to, metrics, events, logs, internalSnap);
             FrameBuilder.ShiftTime(frame, _clockOffsetMs ?? 0);
-            _snapshotOpen = true;
+            _snapshotExperiments = _experiments.ActiveFingerprints;
+            _snapshotEvents = frame.Events;
             return frame;
+        }
+
+        static void LoseExposures(List<EventSample> rows)
+        {
+            foreach (var row in rows)
+                if (row.Name == "experiment.exposure" && row.Assignment != null) row.Assignment.Exposed = false;
+        }
+
+        internal static void LoseFrames(List<Frame> frames, int start, int end)
+        {
+            for (var i = start; i < end; i++) LoseExposures(frames[i].Events);
         }
 
         internal void AbandonSnapshot()
         {
-            _snapshotOpen = false;
+            if (_snapshotEvents != null) LoseExposures(_snapshotEvents);
+            _snapshotEvents = null;
+            _snapshotExperiments = null;
+            _pendingLoss = true;
         }
 
         internal void CommitSnapshot(FrameBatch batch)
         {
             if (batch.Frames[0].Seq != _seq + 1) throw new InvalidOperationException("snapshots must be completed in sequence");
-            _snapshotOpen = false;
+            if (batch.DroppedEvents > 0)
+            {
+                LoseExposures(_snapshotEvents);
+                foreach (var frame in batch.Frames)
+                    foreach (var row in frame.Events)
+                        if (row.Name == "experiment.exposure" && row.Assignment != null) row.Assignment.Exposed = true;
+            }
+            _snapshotEvents = null;
+            var experiments = _snapshotExperiments;
+            _snapshotExperiments = null;
             _seq = batch.Frames[batch.Frames.Count - 1].Seq;
             var capacity = _settings.MaxPendingFrames;
             var overflow = Math.Max(0, _pendingFrames.Count + batch.Frames.Count - capacity);
+            _pendingLoss |= overflow > 0 || batch.DroppedRows > 0;
             if (overflow > 0)
             {
-                _pendingFrames.RemoveRange(0, Math.Min(overflow, _pendingFrames.Count));
+                var removed = Math.Min(overflow, _pendingFrames.Count);
+                LoseFrames(_pendingFrames, 0, removed);
+                LoseFrames(batch.Frames, 0, overflow - removed);
+                _pendingFrames.RemoveRange(0, removed);
                 Internal.FramesFailed += overflow;
             }
             for (var i = Math.Max(0, batch.Frames.Count - capacity); i < batch.Frames.Count; i++)
             {
-                _pendingFrames.Add(batch.Frames[i]);
+                var frame = batch.Frames[i];
+                if (frame.Events.Count > 0 && experiments.Count > 0) frame.ExperimentFingerprints = experiments;
+                _pendingFrames.Add(frame);
             }
         }
 
@@ -374,9 +466,9 @@ namespace Wardx
         /// CommitRetained or AbortRetained once the frames are delivered or lost. A snapshot that is
         /// still being split owns the next seq, so the flight waits for a later sync.
         /// </summary>
-        internal FrameBatch CaptureRetainedFrames()
+        internal FrameBatch CaptureRetainedFrames(int envelopeBytes = 0)
         {
-            if (_retained == null || !ClockAligned || _snapshotOpen) return null;
+            if (_retained == null || !ClockAligned || _snapshotExperiments != null) return null;
             var metrics = _retained.BeginFlight();
             if (metrics == null) return null;
             var now = Clock.UnixMs() + _clockOffsetMs.Value;
@@ -388,12 +480,26 @@ namespace Wardx
                 Counters = metrics.Counters,
                 Distincts = metrics.Distincts
             };
-            var batch = FrameBuilder.SplitToMaxBytes(frame, _settings.MaxFrameBytes, _settings.MaxEnvelopeItems);
-            _seq = batch.Frames[batch.Frames.Count - 1].Seq;
-            return batch;
+            try
+            {
+                var batch = FrameBuilder.SplitToMaxBytes(frame, _settings.MaxFrameBytes, _settings.MaxEnvelopeItems,
+                    _settings.MaxEnvelopeBytes - envelopeBytes);
+                _deliveryLost |= batch.DroppedRows > 0;
+                _seq = batch.Frames[batch.Frames.Count - 1].Seq;
+                return batch;
+            }
+            catch
+            {
+                _retained.AbortFlight();
+                throw;
+            }
         }
 
+        internal void CloseRetained() => _retained?.Close();
+
         internal void SaveRetained() => _retained?.SaveIfDirty();
+
+        internal void SaveRemainingRetained(List<Frame> frames, int start) => _retained.SaveRemaining(frames, start);
 
         internal void CommitRetained() => _retained.CommitFlight();
 
@@ -424,6 +530,8 @@ namespace Wardx
 
         public List<Frame> TakePendingFrames()
         {
+            _deliveryLost |= _pendingLoss;
+            _pendingLoss = false;
             var frames = _pendingFrames;
             _pendingFrames = new List<Frame>();
             return frames;
@@ -440,7 +548,7 @@ namespace Wardx
                 if (frame.WireBytes <= 0) throw new InvalidOperationException("pending frame has no measured size");
                 var nextItems = items + frame.RowCount;
                 var nextBytes = bytes + frame.WireBytes + (end > start ? 1 : 0);
-                if (end > start && (nextItems > _settings.MaxEnvelopeItems || nextBytes > _settings.MaxEnvelopeBytes)) break;
+                if (nextItems > _settings.MaxEnvelopeItems || nextBytes > _settings.MaxEnvelopeBytes) break;
                 items = nextItems;
                 bytes = nextBytes;
                 end++;
@@ -459,9 +567,17 @@ namespace Wardx
             Internal.BytesCompressed += compressed;
         }
 
+        internal bool TakeDeliveryLoss(bool preserve = false)
+        {
+            var lost = _deliveryLost;
+            if (!preserve) _deliveryLost = false;
+            return lost;
+        }
+
         public void RecordSyncResult(bool ok, int frames, double ms)
         {
             Internal.LastSyncMs = ms;
+            _deliveryLost |= !ok && frames > 0;
             if (ok) Internal.FramesSent += frames;
             else Internal.FramesFailed += Math.Max(frames, 1);
         }
@@ -479,12 +595,33 @@ namespace Wardx
         T Wrap<T>(T series, T noopSentinel, string name, IReadOnlyDictionary<string, object> dims, Func<T, bool, T> factory)
             where T : class
         {
+            if (ReferenceEquals(series, noopSentinel))
+            {
+                var rejected = (T)(object)_rejected;
+                return _tracer == null ? rejected : factory(rejected, true);
+            }
             if (_tracer == null) return series;
-            if (ReferenceEquals(series, noopSentinel)) return factory(series, true);
             if (_wrappers.TryGetValue(series, out var cached)) return (T)cached;
             var wrapped = factory(series, false);
             _wrappers[series] = wrapped;
             return wrapped;
+        }
+
+        // A cached rejected handle must still signal loss in each window where it is used.
+        sealed class RejectedMetric : ICounter, IGauge, IHistogram, IDistinct
+        {
+            readonly InternalMetrics _metrics;
+            public RejectedMetric(InternalMetrics metrics) { _metrics = metrics; }
+            void Drop()
+            {
+                if (_metrics.CardinalityDropped == 0) _metrics.CardinalityDropped = 1;
+            }
+            public void Inc() => Drop();
+            public void Add(double n) => Drop();
+            public void Set(double value) => Drop();
+            public void Observe(double value) => Drop();
+            public void Observe(double value, IReadOnlyDictionary<string, object> attrs) => Drop();
+            public void Add(string identifier) => Drop();
         }
 
         static List<object> AssignmentWire(ExperimentAssignment assignment)

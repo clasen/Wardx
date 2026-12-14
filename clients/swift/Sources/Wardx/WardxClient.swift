@@ -17,7 +17,7 @@ public final class WardxClient: @unchecked Sendable {
     private let sessionId = Ids.ulid()
 
     /// Guards the core, attributes, and config context.
-    private let gate = NSLock()
+    private let gate: InstrumentationGate
     /// Guards stop state, the shutdown task, and the scheduler. Taken before `queueGate`.
     private let lifecycleGate = NSLock()
     /// Guards the coalescing sync and snapshot queues.
@@ -26,16 +26,17 @@ public final class WardxClient: @unchecked Sendable {
     private var attributes: [String: JSONValue] = [:]
     private var configContext: String?
     private var stopped = false
-    private var shutdownTask: Task<Void, Never>?
+    private var shutdownTask: Task<Bool, Never>?
     private var stopScheduler: (() -> Void)?
     private var lifecycle: LifecycleObserver?
-    private var syncTail: Task<Void, Never>?
+    private var syncTail: Task<Bool, Never>?
     private var queuedSync: PendingSync?
     private var snapshotTail: Task<Void, Never>?
     private var queuedSnapshot: PendingSnapshot?
 
     private init(settings: Settings, transport: (any SyncTransport)?, readRssBytes: @escaping @Sendable () -> Double, sdk: SdkIdentity) throws {
         self.settings = settings
+        gate = InstrumentationGate(settings.tracer)
         self.transport = transport
         self.readRssBytes = readRssBytes
         self.sdk = sdk
@@ -44,7 +45,9 @@ public final class WardxClient: @unchecked Sendable {
             return
         }
         attributes = try Self.validateAttributes(settings.attributes ?? [:])
-        core = WardxCore(settings: settings)
+        var coreSettings = settings
+        if settings.tracer != nil { coreSettings.tracer = gate }
+        core = WardxCore(settings: coreSettings)
         restoreConfig()
     }
 
@@ -156,15 +159,19 @@ public final class WardxClient: @unchecked Sendable {
         }
     }
 
-    /// Sends pending frames and keeps scheduling.
-    public func flush() async {
-        await enqueueSync(SyncFlags(flush: true)).value
+    /// Returns false if the sync fails or local telemetry was lost since the previous flush.
+    @discardableResult
+    public func flush() async -> Bool {
+        let task = enqueueSync(SyncFlags(flush: true))
+        let delivered = await task.value
+        guard lifecycleGate.withLock({ task == shutdownTask }) else { return delivered }
+        return gate.withLock { delivered && core?.hasUnsentData != true }
     }
 
     /// Stops scheduling, sends pending frames, and closes the transport.
     public func shutdown() async {
         guard core != nil else { return }
-        let task: Task<Void, Never> = lifecycleGate.withLock {
+        let task: Task<Bool, Never> = lifecycleGate.withLock {
             if let shutdownTask { return shutdownTask }
             stopped = true
             stopScheduler?()
@@ -172,13 +179,13 @@ public final class WardxClient: @unchecked Sendable {
             shutdownTask = task
             return task
         }
-        await task.value
+        _ = await task.value
     }
 
     /// Stops without a final flush; retained values are saved.
     public func stop() {
         guard let core else { return }
-        gate.withLock { core.saveRetained() }
+        gate.withLock { core.closeRetained() }
         let first: Bool = lifecycleGate.withLock {
             if stopped { return false }
             stopped = true
@@ -189,13 +196,21 @@ public final class WardxClient: @unchecked Sendable {
         lifecycle?.remove()
     }
 
-    private func shutdownCore() async {
+    private func shutdownCore() async -> Bool {
         let current = queueGate.withLock { syncTail }
-        await current?.value
-        await runBoundedSync(SyncFlags(flush: true))
-        gate.withLock { core!.saveRetained() }
+        _ = await current?.value
+        let deadline = Clock.monotonicMs() + Double(settings.httpTimeoutMs)
+        let flags = SyncFlags(flush: true)
+        var delivered = await runBoundedSync(flags, deadline: deadline)
+        // Bound late writes to one extra drain within the original shutdown deadline.
+        if gate.withLock({ core!.hasUnsentData }) {
+            let drained = await runBoundedSync(flags, deadline: deadline)
+            delivered = delivered && drained
+        }
+        gate.withLock { core!.closeRetained() }
         transport!.close()
         lifecycle?.remove()
+        return gate.withLock { delivered && !core!.hasUnsentData }
     }
 
     func aggregateTick() {
@@ -208,8 +223,8 @@ public final class WardxClient: @unchecked Sendable {
 
     /// Cuts the frame window, saves retained values, and flushes; returns the flush.
     @discardableResult
-    func suspend() -> Task<Void, Never> {
-        guard let core else { return Task {} }
+    func suspend() -> Task<Bool, Never> {
+        guard let core else { return Task { true } }
         gate.withLock {
             core.suspend()
             core.saveRetained()
@@ -223,10 +238,9 @@ public final class WardxClient: @unchecked Sendable {
     }
 
     func configGet<T: ConfigValue>(_ key: String, _ fallback: T, subjectId: String?) -> T {
-        withCore(fallback) { core in
-            guard let value = try core.configGet(key, subjectId: subjectId) else { return fallback }
-            return T(configValue: value) ?? fallback
-        }
+        let value: JSONValue? = withCore(nil) { try $0.configGet(key, subjectId: subjectId) }
+        guard let value else { return fallback }
+        return T(configValue: value) ?? fallback
     }
 
     func goal(_ name: String, subjectId: String?, value: Double?) {
@@ -281,7 +295,9 @@ public final class WardxClient: @unchecked Sendable {
         }
         guard let frame else { return }
         do {
-            let batch = try FrameBuilder.split(frame, maxFrameBytes: settings.maxFrameBytes, maxFrameRows: settings.maxEnvelopeItems)
+            let available = settings.maxEnvelopeBytes - JSON.byteCount(.object(buildEnvelope()))
+            let batch = try FrameBuilder.split(frame, maxFrameBytes: settings.maxFrameBytes, maxFrameRows: settings.maxEnvelopeItems,
+                                               availableBytes: available)
             try gate.withLock { try core.commitSnapshot(batch) }
             core.traceSnapshot(batch)
         } catch {
@@ -293,10 +309,10 @@ public final class WardxClient: @unchecked Sendable {
     }
 
     @discardableResult
-    func enqueueSync(_ flags: SyncFlags) -> Task<Void, Never> {
-        guard core != nil else { return Task {} }
+    func enqueueSync(_ flags: SyncFlags) -> Task<Bool, Never> {
+        guard core != nil else { return Task { true } }
         return lifecycleGate.withLock {
-            if stopped { return shutdownTask ?? Task {} }
+            if stopped { return shutdownTask ?? Task { false } }
             return queueGate.withLock {
                 if let queued = queuedSync {
                     queued.flags.flush = queued.flags.flush || flags.flush
@@ -306,12 +322,12 @@ public final class WardxClient: @unchecked Sendable {
                 let pending = PendingSync(flags: flags)
                 let previous = syncTail
                 let task = Task.detached { [self] in
-                    await previous?.value
+                    _ = await previous?.value
                     let flags = queueGate.withLock {
                         if queuedSync === pending { queuedSync = nil }
                         return pending.flags
                     }
-                    await runBoundedSync(flags)
+                    return await runBoundedSync(flags)
                 }
                 pending.task = task
                 queuedSync = pending
@@ -323,25 +339,39 @@ public final class WardxClient: @unchecked Sendable {
 
     // MARK: - Sync
 
-    private func runBoundedSync(_ flags: SyncFlags) async {
-        let deadline = Clock.monotonicMs() + Double(settings.httpTimeoutMs)
-        if lifecycleGate.withLock({ stopped }) && !flags.flush { return }
+    private func runBoundedSync(_ flags: SyncFlags, deadline: Double? = nil) async -> Bool {
+        let deadline = deadline ?? (Clock.monotonicMs() + Double(settings.httpTimeoutMs))
+        if lifecycleGate.withLock({ stopped }) && !flags.flush { return false }
+        let delivered: Bool
         do {
-            try await syncOnce(flags, deadline: deadline)
+            delivered = try await syncOnce(flags, deadline: deadline)
         } catch {
             gate.withLock { core!.recordSyncError() }
+            delivered = false
+        }
+        guard flags.flush else { return delivered }
+        let earlierLoss = queueGate.withLock { queuedSync?.lossBeforeSharedBatch }
+        let lost = gate.withLock { core!.takeDeliveryLoss(preserve: earlierLoss != nil) }
+        return delivered && earlierLoss != true && !lost
+    }
+
+    // Only losses from the first shared batch onward belong to both flushes.
+    private func markSharedBatch() {
+        queueGate.withLock {
+            if let queuedSync, queuedSync.flags.flush, queuedSync.lossBeforeSharedBatch == nil {
+                queuedSync.lossBeforeSharedBatch = core!.takeDeliveryLoss()
+            }
         }
     }
 
-    private func syncOnce(_ flags: SyncFlags, deadline: Double) async throws {
+    private func syncOnce(_ flags: SyncFlags, deadline: Double) async throws -> Bool {
         let core = core!
         let aligned = gate.withLock { core.clockAligned }
         let forced = flags.flush || flags.bootstrap
-        if try await !sendPending(flags, sendEmpty: !aligned || forced, deadline: deadline) { return }
-        if aligned || !forced { return }
-        if gate.withLock({ core.clockAligned }) {
-            _ = try await sendPending(flags, sendEmpty: false, deadline: deadline)
-        }
+        guard try await sendPending(flags, sendEmpty: !aligned || forced, deadline: deadline) else { return false }
+        if aligned || !forced { return true }
+        guard gate.withLock({ core.clockAligned }) else { return false }
+        return try await sendPending(flags, sendEmpty: false, deadline: deadline)
     }
 
     private func sendPending(_ flags: SyncFlags, sendEmpty: Bool, deadline: Double) async throws -> Bool {
@@ -350,41 +380,67 @@ public final class WardxClient: @unchecked Sendable {
         } else {
             await queueGate.withLock { snapshotTail }?.value
         }
-        let frames = gate.withLock { core!.takePendingFrames() }
+        let frames = gate.withLock {
+            if flags.flush { markSharedBatch() }
+            return core!.takePendingFrames()
+        }
         let phase = flags.bootstrap ? "bootstrap" : flags.flush ? "flush" : "tick"
         if sendEmpty || !frames.isEmpty {
             let sent = await postFrames(phase, frames, deadline: deadline)
             if !sent.ok { return false }
         }
-        return try await sendRetained(phase, deadline: deadline)
+        return try await sendRetained(phase, flush: flags.flush, deadline: deadline)
     }
 
     /// Retained frames travel in their own envelopes after the regular ones, so they can never
-    /// take regular frames down with them. A permanent rejection drops the flight instead of
-    /// retrying it on every sync.
-    private func sendRetained(_ phase: String, deadline: Double) async throws -> Bool {
+    /// take regular frames down with them. Only a permanently rejected envelope is discarded.
+    private func sendRetained(_ phase: String, flush: Bool, deadline: Double) async throws -> Bool {
         let core = core!
-        guard let retained = try gate.withLock({ try core.captureRetainedFrames() }) else { return true }
-        core.traceSnapshot(retained)
-        let sent = await postFrames(phase, retained.frames, deadline: deadline)
-        let settled = sent.ok || [400, 413, 415].contains(sent.status)
-        gate.withLock {
-            if settled { core.commitRetained() } else { core.abortRetained() }
+        guard settings.retainedPath != nil else { return true }
+        let envelopeBytes = JSON.byteCount(.object(buildEnvelope()))
+        let (batch, deferred) = try gate.withLock {
+            if flush && core.hasPendingRetained { markSharedBatch() }
+            let frames = try core.captureRetainedFrames(envelopeBytes: envelopeBytes)
+            return (frames, frames == nil && core.hasPendingRetained)
         }
-        return sent.ok
+        guard let retained = batch else { return !deferred }
+        core.traceSnapshot(retained)
+        var start = 0
+        let frames = retained.frames
+        while start < frames.count {
+            let sent = await postEnvelope(phase, frames, start: start, deadline: deadline)
+            gate.withLock {
+                if sent.ok || [400, 413, 415].contains(sent.status) {
+                    start = sent.end
+                    if start == frames.count { core.commitRetained() }
+                    else { core.saveRemainingRetained(frames[start...]) }
+                }
+                if !sent.ok && start < frames.count { core.abortRetained() }
+            }
+            if !sent.ok { return false }
+        }
+        return true
     }
 
     private func postFrames(_ phase: String, _ frames: [Frame], deadline: Double) async -> (ok: Bool, status: Int?) {
         var start = 0
         repeat {
             let sent = await postEnvelope(phase, frames, start: start, deadline: deadline)
-            if !sent.ok { return (false, sent.status) }
+            if sent.oversized {
+                gate.withLock { core!.loseFrames(frames[start...start]) }
+                start += 1
+                continue
+            }
+            if !sent.ok {
+                gate.withLock { core!.loseFrames(frames[start...]) }
+                return (false, sent.status)
+            }
             start = sent.end
         } while start < frames.count
         return (true, nil)
     }
 
-    private func postEnvelope(_ phase: String, _ frames: [Frame], start: Int, deadline: Double) async -> (ok: Bool, end: Int, status: Int?) {
+    private func postEnvelope(_ phase: String, _ frames: [Frame], start: Int, deadline: Double) async -> (ok: Bool, end: Int, status: Int?, oversized: Bool) {
         let core = core!
         let transport = transport!
         let unsent = frames.count - start
@@ -396,8 +452,20 @@ public final class WardxClient: @unchecked Sendable {
             try Self.checkDeadline(deadline)
             var envelope = buildEnvelope()
             let end = core.envelopeEnd(frames, start: start, baseBytes: JSON.byteCount(.object(envelope)))
-            envelope["frames"] = .array(frames[start..<end].map { $0.wire() })
+            if end == start && unsent > 0 {
+                gate.withLock { core.recordSyncResult(ok: false, frames: 1, ms: 0) }
+                return (false, start, nil, true)
+            }
+            // Each response can invalidate evidence in the remaining envelopes.
+            envelope["frames"] = .array(frames[start..<end].map { frame in
+                var current = frame
+                if current.experimentFingerprints != nil {
+                    gate.withLock { core.filterSealedEvents(&current) }
+                }
+                return current.wire()
+            })
             let json = Data(JSON.stringify(.object(envelope)).utf8)
+            guard json.count <= settings.maxEnvelopeBytes else { throw WardxError("envelope exceeds maxEnvelopeBytes") }
             let body = try Gzip.compress(json)
             count = end - start
             bytesUncompressed = json.count
@@ -412,7 +480,7 @@ public final class WardxClient: @unchecked Sendable {
             guard result.ok else {
                 gate.withLock { core.recordSyncResult(ok: false, frames: unsent, ms: ms) }
                 traceSync(phase, count, bytesUncompressed, bytesCompressed, ms, ok: false, status: result.status, applied: false)
-                return (false, start, result.status)
+                return (false, end, result.status, false)
             }
             let (applied, version) = try gate.withLock {
                 let applied = try applyResponse(result.text, sentAt: sentAt, receivedAt: receivedAt)
@@ -420,12 +488,12 @@ public final class WardxClient: @unchecked Sendable {
                 return (applied, core.configStore.version)
             }
             traceSync(phase, count, bytesUncompressed, bytesCompressed, ms, ok: true, status: result.status, applied: applied, version: version)
-            return (true, end, result.status)
+            return (true, end, result.status, false)
         } catch {
             let ms = Clock.monotonicMs() - started
             gate.withLock { core.recordSyncResult(ok: false, frames: unsent, ms: ms) }
             traceSync(phase, count, bytesUncompressed, bytesCompressed, ms, ok: false, status: nil, applied: false)
-            return (false, start, nil)
+            return (false, start, nil, false)
         }
     }
 
@@ -457,28 +525,43 @@ public final class WardxClient: @unchecked Sendable {
     /// Applies a successful response under the lock; returns whether it carried a config snapshot.
     private func applyResponse(_ text: String?, sentAt: Int64, receivedAt: Int64) throws -> Bool {
         let core = core!
-        guard let text, !text.isEmpty, let json = try? JSON.parse(text), json["ok"] == .bool(true) else { return false }
-        guard let serverTime = json["serverTime"]?.numberValue else { throw WardxError("sync response is missing serverTime") }
-        core.alignClock(serverTime: Int64(serverTime), sentAt: sentAt, receivedAt: receivedAt)
+        guard let text, let json = try? JSON.parse(text), json["ok"] == .bool(true) else {
+            throw WardxError("sync was not acknowledged")
+        }
+        guard let time = json["serverTime"]?.numberValue, let serverTime = Int64(exactly: time) else {
+            throw WardxError("sync response is missing serverTime")
+        }
+        let applied = try applyConfig(json)
+        core.alignClock(serverTime: serverTime, sentAt: sentAt, receivedAt: receivedAt)
         if let version = json["configVersion"]?.numberValue { core.recordConfigVersion(version) }
-        guard try applyConfig(json) else { return false }
+        guard applied else { return false }
         if let path = settings.configPath { ConfigCache.save(text, to: path) }
         return true
     }
 
     /// Applies the config snapshot of a sync response; returns whether it carried one.
     private func applyConfig(_ json: JSONValue) throws -> Bool {
-        guard let config = json["config"]?.objectValue, let version = json["configVersion"]?.numberValue else { return false }
-        let experiments = (config["experiments"]?.arrayValue ?? []).compactMap(\.objectValue).map(ExperimentDefinition.init(wire:))
-        try core!.applyConfig(version: Int(version), values: config["values"]?.objectValue ?? [:], experiments: experiments)
-        configContext = json["configContext"]?.stringValue
+        guard let config = json["config"] else { return false }
+        guard let number = json["configVersion"]?.numberValue, let version = Int(exactly: number), version >= 0,
+              let context = json["configContext"]?.stringValue, context.utf8.count == 16,
+              context.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let values = config["values"]?.objectValue, let definitions = config["experiments"]?.arrayValue else {
+            throw WardxError("invalid config snapshot")
+        }
+        let experiments = try definitions.map { item in
+            guard let wire = item.objectValue, wire["id"]?.stringValue?.isEmpty == false,
+                  wire["variants"]?.arrayValue?.isEmpty == false else { throw WardxError("invalid experiment") }
+            return ExperimentDefinition(wire: wire)
+        }
+        try core!.applyConfig(version: version, values: values, experiments: experiments)
+        configContext = context
         return true
     }
 
     private func restoreConfig() {
         guard let path = settings.configPath, let cached = ConfigCache.load(from: path) else { return }
         // A cache the SDK cannot apply is ignored; the next sync replaces it.
-        if let json = try? JSON.parse(cached) { _ = try? applyConfig(json) }
+        if let json = try? JSON.parse(cached), json["ok"] == .bool(true) { _ = try? applyConfig(json) }
     }
 
     private func traceSync(
@@ -538,7 +621,8 @@ public final class WardxClient: @unchecked Sendable {
 
 private final class PendingSync: @unchecked Sendable {
     var flags: SyncFlags
-    var task: Task<Void, Never>?
+    var lossBeforeSharedBatch: Bool?
+    var task: Task<Bool, Never>?
 
     init(flags: SyncFlags) {
         self.flags = flags
@@ -610,7 +694,7 @@ private enum Scheduler {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(max(1, settings.nextSyncDelayMs())) * 1_000_000)
                 guard !Task.isCancelled, let client = reference.client else { return }
-                await client.enqueueSync(SyncFlags()).value
+                _ = await client.enqueueSync(SyncFlags()).value
             }
         }
         return {
@@ -620,11 +704,40 @@ private enum Scheduler {
     }
 }
 
+/// Measurement callbacks run synchronously after releasing the core lock, so a
+/// tracer can use the same client. Frame and sync callbacks already run unlocked.
+final class InstrumentationGate: WardxTracer, @unchecked Sendable {
+    private let lock = NSLock()
+    private let tracer: (any WardxTracer)?
+    private var callbacks: [(any WardxTracer) -> Void] = []
+
+    init(_ tracer: (any WardxTracer)?) {
+        self.tracer = tracer
+    }
+
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        guard let tracer else { return try lock.withLock(body) }
+        lock.lock()
+        defer {
+            let pending = callbacks
+            callbacks = []
+            lock.unlock()
+            for callback in pending { callback(tracer) }
+        }
+        return try body()
+    }
+
+    func event(_ record: EventRecord) { callbacks.append { $0.event(record) } }
+    func log(_ record: LogRecord) { callbacks.append { $0.log(record) } }
+    func measure(_ record: MeasureRecord) { callbacks.append { $0.measure(record) } }
+    func frame(_ record: FrameRecord) { tracer?.frame(record) }
+}
+
 final class LockedCounter: Counter, @unchecked Sendable {
-    private let gate: NSLock
+    private let gate: InstrumentationGate
     private let inner: any Counter
 
-    init(_ gate: NSLock, _ inner: any Counter) {
+    init(_ gate: InstrumentationGate, _ inner: any Counter) {
         self.gate = gate
         self.inner = inner
     }
@@ -639,10 +752,10 @@ final class LockedCounter: Counter, @unchecked Sendable {
 }
 
 final class LockedGauge: Gauge, @unchecked Sendable {
-    private let gate: NSLock
+    private let gate: InstrumentationGate
     private let inner: any Gauge
 
-    init(_ gate: NSLock, _ inner: any Gauge) {
+    init(_ gate: InstrumentationGate, _ inner: any Gauge) {
         self.gate = gate
         self.inner = inner
     }
@@ -653,10 +766,10 @@ final class LockedGauge: Gauge, @unchecked Sendable {
 }
 
 final class LockedHistogram: Histogram, @unchecked Sendable {
-    private let gate: NSLock
+    private let gate: InstrumentationGate
     private let inner: any Histogram
 
-    init(_ gate: NSLock, _ inner: any Histogram) {
+    init(_ gate: InstrumentationGate, _ inner: any Histogram) {
         self.gate = gate
         self.inner = inner
     }
@@ -667,10 +780,10 @@ final class LockedHistogram: Histogram, @unchecked Sendable {
 }
 
 final class LockedDistinct: Distinct, @unchecked Sendable {
-    private let gate: NSLock
+    private let gate: InstrumentationGate
     private let inner: any Distinct
 
-    init(_ gate: NSLock, _ inner: any Distinct) {
+    init(_ gate: InstrumentationGate, _ inner: any Distinct) {
         self.gate = gate
         self.inner = inner
     }

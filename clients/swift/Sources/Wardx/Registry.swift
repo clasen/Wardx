@@ -5,8 +5,8 @@ enum DimensionCheck {
 
 enum Dimensions {
     static func dimKey(_ dims: Dims?) -> String {
-        guard let dims, !dims.isEmpty else { return "" }
-        return dims.keys.sorted().map { $0 + "=" + dims[$0]!.text }.joined(separator: "\n")
+        guard let values = jsonObject(dims), !values.isEmpty else { return "" }
+        return JSON.stringify(.object(values))
     }
 
     static func validate(_ dims: Dims?, maxKeys: Int, maxValueLength: Int) throws -> DimensionCheck {
@@ -71,7 +71,9 @@ final class MetricsRegistry {
     private var gauges = SeriesMap<GaugeSeries>()
     private var histograms = SeriesMap<HistogramSeries>()
     private var distincts = SeriesMap<HyperLogLog>()
-    private var rejected = Set<String>()
+    private var rejected = Set<UInt64>()
+    private var rejectionOrder: [UInt64] = []
+    private var oldestRejection = 0
 
     init(
         maxSeriesPerMetric: Int,
@@ -155,6 +157,19 @@ final class MetricsRegistry {
             || distincts.all.contains { $0.dirty }
     }
 
+    private func reject(_ kind: Character, _ name: String, _ key: String) {
+        let fingerprint = Hash.subjectHash64(salt: String(kind), subjectId: name + "\0" + key)
+        guard rejected.insert(fingerprint).inserted else { return }
+        if rejectionOrder.count < maxSeriesPerMetric {
+            rejectionOrder.append(fingerprint)
+        } else {
+            rejected.remove(rejectionOrder[oldestRejection])
+            rejectionOrder[oldestRejection] = fingerprint
+            oldestRejection = (oldestRejection + 1) % maxSeriesPerMetric
+        }
+        onCardinalityDropped()
+    }
+
     private func series<T>(
         _ map: inout SeriesMap<T>,
         _ kind: Character,
@@ -165,17 +180,13 @@ final class MetricsRegistry {
         if name.isEmpty { throw WardxError("metric name must be a non-empty string") }
         let checked = try Dimensions.validate(dims, maxKeys: maxDimensionKeys, maxValueLength: maxDimensionValueLength)
         let key = Dimensions.dimKey(dims)
-        let rejectKey = "\(kind)\0\(name)\0\(key)"
-        if rejected.contains(rejectKey) { return nil }
         guard case .ok(let resolved) = checked else {
-            rejected.insert(rejectKey)
-            onCardinalityDropped()
+            reject(kind, name, key)
             return nil
         }
         if let existing = map.get(name, key) { return existing }
         if map.count(name) >= maxSeriesPerMetric {
-            rejected.insert(rejectKey)
-            onCardinalityDropped()
+            reject(kind, name, key)
             return nil
         }
         let created = factory(resolved)
@@ -206,6 +217,7 @@ struct EventSample {
     let time: Int64
     let name: String
     let attrs: [String: JSONValue]?
+    var assignment: ExperimentAssignment?
 }
 
 struct LogSample {
@@ -246,11 +258,17 @@ struct EventBuffer {
 
     var count: Int { buffer.count }
 
-    mutating func push(_ name: String, _ attrs: [String: JSONValue]?) throws -> Bool {
+    mutating func push(_ name: String, _ attrs: [String: JSONValue]?, assignment: ExperimentAssignment? = nil) throws -> Bool {
         if name.isEmpty { throw WardxError("event name must be a non-empty string") }
         if buffer.count >= max { return false }
-        buffer.append(EventSample(time: Clock.unixMs(), name: name, attrs: attrs))
+        buffer.append(EventSample(time: Clock.unixMs(), name: name, attrs: attrs, assignment: assignment))
         return true
+    }
+
+    mutating func removeAll(where predicate: (EventSample) -> Bool) -> Int {
+        let before = buffer.count
+        buffer.removeAll(where: predicate)
+        return before - buffer.count
     }
 
     mutating func swap() -> [EventSample] {

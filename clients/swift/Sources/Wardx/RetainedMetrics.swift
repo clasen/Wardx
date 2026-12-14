@@ -15,6 +15,7 @@ final class RetainedMetrics {
     private var series = Set<ObjectIdentifier>()
     private var flight: MetricSnapshot?
     private var dirty = false
+    private var closed = false
 
     init(settings: Settings, path: String, onCardinalityDropped: @escaping () -> Void) {
         url = URL(fileURLWithPath: path)
@@ -56,16 +57,32 @@ final class RetainedMetrics {
         dirty = true
     }
 
+    var hasPending: Bool { pending.isDirty() }
+
+    func close() {
+        saveIfDirty()
+        closed = true
+    }
+
     func saveIfDirty() {
         if dirty { save() }
     }
 
     /// Moves pending values into the flight, or returns nil when nothing is pending or a flight is open.
     func beginFlight() -> MetricSnapshot? {
-        guard flight == nil, pending.isDirty() else { return nil }
+        guard !closed, flight == nil, hasPending else { return nil }
         flight = pending.snapshotAndReset()
         save()
         return flight
+    }
+
+    // Only the unacknowledged suffix can be restored after a restart.
+    func saveRemaining(_ frames: ArraySlice<Frame>) {
+        flight = MetricSnapshot(
+            counters: frames.flatMap(\.counters).filter { $0.name != WireProtocol.Internal.frameRowsDropped },
+            distincts: frames.flatMap(\.distincts)
+        )
+        save()
     }
 
     func commitFlight() {
@@ -91,6 +108,8 @@ final class RetainedMetrics {
     }
 
     private func save() {
+        // A replacement client may own the file while this flight finishes.
+        guard !closed else { return }
         dirty = false
         let state: JSONValue = .object([
             "version": .number(Double(Self.formatVersion)),

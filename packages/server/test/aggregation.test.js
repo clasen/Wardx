@@ -39,6 +39,24 @@ function distinctBody(ids, salt = 'test-salt') {
   return hll.snapshot();
 }
 
+test('role totals exclude activity from other roles in an empty window for the requested role', () => {
+  const agg = aggregator();
+  agg.ingest(sampleEnvelope());
+  const [all] = agg.snapshot();
+  assert.deepEqual([all.frames, all.events, all.logs], [1, 1, 1]);
+  const [other] = agg.snapshot({ role: 'worker' });
+  assert.deepEqual([other.frames, other.events, other.logs], [0, 0, 0]);
+});
+
+test('aggregate series keys preserve dimension types and embedded separators across workers', () => {
+  const agg = aggregator(4);
+  const now = Date.now();
+  const dims = [{ build: 1 }, { build: '1' }, { a: 'x\nb=y' }, { a: 'x', b: 'y' }];
+  for (const value of dims) agg.ingest(envelopeWithCounters([['requests', value, 1]], now));
+  agg.ingest(envelopeWithCounters([['requests', { b: 'y', a: 'x' }, 1]], now));
+  assert.deepEqual(agg.snapshot()[0].counters.map((row) => row.value), [1, 1, 1, 2]);
+});
+
 test('FrameAggregator merges overlapping HLL sketches across workers', () => {
   const agg = aggregator();
   const now = Date.now();

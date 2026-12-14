@@ -183,6 +183,63 @@ test('remote config survives a restart without connectivity', async () => {
   }
 });
 
+test('invalid cached config cannot block a fresh sync or leave partially applied values', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wardx-config-'));
+  const configPath = join(dir, 'config.json');
+  try {
+    await withServer(async (server, endpoint) => {
+      const config = { values: { stale: true }, experiments: [] };
+      const cached = { ok: true, configVersion: 12, configContext: '0123456789abcdef', config };
+      for (const invalid of [
+        { configContext: 'bad' }, { configVersion: -1 }, { ok: false },
+        { config: { ...config, experiments: [{ enabled: true, goalMetric: 'win' }] } }
+      ]) {
+        writeFileSync(configPath, JSON.stringify({ ...cached, ...invalid }));
+        const wardx = createWardx({ endpoint, configPath, projectKey: 'test-key', project: 'demo',
+          role: 'client', appVersion: '1', environment: 'test', privacySalt: 'test-salt' });
+        try {
+          assert.equal(wardx.config.get('stale', false), false);
+          assert.deepEqual(await wardx.flush(), { ok: true });
+          assert.equal(wardx.config.get('message.delayMs', 0), 1000);
+        } finally { await wardx.shutdown(); }
+      }
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a disabled cached experiment cannot discard a conversion recorded before bootstrap', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wardx-config-'));
+  try {
+    await withServer(async (server, endpoint) => {
+      const control = server.wardx.control;
+      const options = () => ({ expectedVersion: control.getConfig('demo').version, reason: 'test restart' });
+      control.upsertExperiment('demo', {
+        id: 'restart', enabled: true, allocation: 1, salt: 'stable', roles: ['client'],
+        goalMetric: 'win', assignmentUnitKind: 'subject', terminalRetentionMs: 604800000,
+        variants: [{ key: 'a', weight: 1, values: { 'message.delayMs': 500 } }]
+      }, options());
+      const settings = { endpoint, configPath: join(dir, 'config.json'), projectKey: 'test-key',
+        project: 'demo', role: 'client', appVersion: '1', environment: 'test', privacySalt: 'test-salt' };
+      const first = createWardx(settings);
+      await first.shutdown();
+      control.setExperimentEnabled('demo', 'restart', false, options());
+      const wardx = createWardx(settings);
+      try {
+        wardx.identify('subject');
+        assert.equal(wardx.config.get('message.delayMs', 0), 500);
+        wardx.experiment.goal('win');
+        wardx.conversion('subject', 'purchase');
+        assert.deepEqual(await wardx.flush(), { ok: false });
+        const frames = server.wardx.sink.envelopes.flatMap((envelope) => envelope.frames);
+        assert.deepEqual(frames.flatMap((frame) => frame.events.map((row) => row[1])), ['retention.conversion']);
+        assert.ok(frames.some((frame) => frame.metrics.counters.some(
+          ([name, , count]) => name === 'wardx.internal.events_dropped' && count === 2
+        )));
+      } finally { await wardx.shutdown(); }
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('independent SDK workers merge overlapping distinct sketches at one server', async () => {
   await withServer(async (server, endpoint) => {
     const workerSubjects = [
@@ -435,12 +492,12 @@ test('envelopes respect maxEnvelopeBytes and a failed envelope discards the rest
   }
 });
 
-async function capturedClient() {
+async function capturedClient(options = {}) {
   const recorded = { envelopes: [], closes: 0 };
   const wardx = createWardx({
     endpoint: 'http://127.0.0.1:1', projectKey: 'test-key', project: 'demo', role: 'client',
     appVersion: '1.0.0', environment: 'test', privacySalt: 'test-salt',
-    aggregateIntervalMs: 60_000, syncIntervalMs: 60_000
+    aggregateIntervalMs: 60_000, syncIntervalMs: 60_000, ...options
   });
   alignClock(wardx);
   wardx._transport = {
@@ -453,6 +510,390 @@ async function capturedClient() {
   await wardx._syncChain;
   return { wardx, recorded };
 }
+
+function blockNextPost(wardx) {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const post = wardx._transport.post;
+  wardx._transport.post = async (body) => {
+    wardx._transport.post = post;
+    started.resolve();
+    const response = await release.promise;
+    return response ?? post(body);
+  };
+  return { started: started.promise, release: release.resolve };
+}
+
+test('lost exposures can be recorded again and stale sealed evidence cannot discard conversions', async () => {
+  await withServer(async (server, endpoint) => {
+    const control = server.wardx.control;
+    const edit = () => ({ expectedVersion: control.getConfig('demo').version, reason: 'test delivery' });
+    control.upsertExperiment('demo', {
+      id: 'delay', enabled: true, allocation: 1, salt: 'stable', roles: ['client'],
+      goalMetric: 'win', assignmentUnitKind: 'subject', terminalRetentionMs: 604800000,
+      variants: [{ key: 'a', weight: 1, values: { 'message.delayMs': 500 } }]
+    }, edit());
+    const wardx = createWardx({ endpoint, projectKey: 'test-key', project: 'demo', role: 'client',
+      appVersion: '1', environment: 'test', privacySalt: 'test-salt', maxBufferedEvents: 3 });
+    const names = () => server.wardx.sink.envelopes.flatMap((e) => e.frames.flatMap((f) => f.events.map((row) => row[1])));
+    try {
+      await wardx._syncChain;
+      wardx.identify('one');
+      for (let i = 0; i < 3; i++) wardx.event('fill');
+      wardx.config.get('message.delayMs', 0);
+      assert.deepEqual(await wardx.flush(), { ok: false });
+      wardx.config.get('message.delayMs', 0);
+      wardx.experiment.goal('win');
+      wardx.conversion('one', 'purchase');
+      assert.deepEqual(await wardx.flush(), { ok: true });
+      assert.deepEqual(names().slice(3), ['experiment.exposure', 'experiment.goal', 'retention.conversion']);
+
+      const { started, release } = blockNextPost(wardx);
+      const refresh = wardx.flush();
+      await started;
+      try {
+        wardx.identify('two');
+        wardx.config.get('message.delayMs', 0);
+        wardx.experiment.goal('win');
+        wardx.conversion('two', 'purchase');
+        await wardx._enqueueSnapshot();
+        control.setExperimentEnabled('demo', 'delay', false, edit());
+      } finally { release(); }
+      assert.deepEqual(await refresh, { ok: true });
+      assert.deepEqual(await wardx.flush(), { ok: false });
+      assert.deepEqual(names().slice(6), ['retention.conversion']);
+      assert.deepEqual(await wardx.flush(), { ok: true });
+    } finally { await wardx.shutdown(); }
+  });
+});
+
+test('failed or evicted exposures invalidate queued goals and allow a new exposure', async () => {
+  for (const evict of [false, true]) {
+    const { wardx, recorded } = await capturedClient({ maxPendingFrames: evict ? 1 : 10 });
+    try {
+      wardx._core.applyConfig(1, { values: { flag: 0 }, experiments: [{
+        id: 'test', enabled: true, allocation: 1, salt: 'stable', goalMetric: 'win',
+        variants: [{ key: 'a', weight: 1, values: { flag: 1 } }]
+      }] });
+      wardx.identify('user');
+      wardx.config.get('flag', 0);
+      await wardx._enqueueSnapshot();
+      const block = evict ? null : blockNextPost(wardx);
+      const first = block && wardx.flush();
+      if (block) await block.started;
+      wardx.experiment.goal('win');
+      wardx.conversion('user', 'purchase');
+      if (block) {
+        await wardx._enqueueSnapshot();
+        block.release({ ok: false, status: 503 });
+        assert.deepEqual(await first, { ok: false });
+      }
+      assert.deepEqual(await wardx.flush(), { ok: false });
+      const events = () => recorded.envelopes.flatMap((e) => e.frames.flatMap((f) => f.events.map((r) => r[1])));
+      assert.deepEqual(events(), ['retention.conversion']);
+      wardx.config.get('flag', 0);
+      wardx.experiment.goal('win');
+      assert.deepEqual(await wardx.flush(), { ok: true });
+      assert.deepEqual(events().slice(1), ['experiment.exposure', 'experiment.goal']);
+    } finally { await wardx.shutdown(); }
+  }
+});
+
+test('events and logs capture nested attributes when recorded', async () => {
+  const { wardx, recorded } = await capturedClient();
+  try {
+    const attrs = { n: 1, items: [{ value: 'original' }] };
+    wardx.event('one', attrs);
+    wardx.log.info('one', attrs);
+    attrs.n = 2;
+    attrs.items[0].value = 'changed';
+    assert.deepEqual(await wardx.flush(), { ok: true });
+    const frames = recorded.envelopes.flatMap((e) => e.frames);
+    const original = { n: 1, items: [{ value: 'original' }] };
+    assert.deepEqual(frames.flatMap((f) => f.events)[0][2], original);
+    assert.deepEqual(frames.flatMap((f) => f.logs)[0][3], original);
+  } finally { await wardx.shutdown(); }
+});
+
+test('buffered attributes preserve JSON serializers and Buffer contents for events and logs', async () => {
+  class Item {
+    raw = 'internal';
+    toJSON() { return { value: 'visible' }; }
+  }
+  const { wardx, recorded } = await capturedClient();
+  try {
+    const attrs = { item: new Item(), bytes: Buffer.from([2, 3]) };
+    wardx.event('saved', attrs);
+    wardx.log.info('saved', attrs);
+    attrs.bytes[0] = 9;
+    assert.deepEqual(await wardx.flush(), { ok: true });
+    const frames = recorded.envelopes.flatMap((e) => e.frames);
+    const expected = { item: { value: 'visible' }, bytes: { type: 'Buffer', data: [2, 3] } };
+    assert.deepEqual(frames.flatMap((f) => f.events)[0][2], expected);
+    assert.deepEqual(frames.flatMap((f) => f.logs)[0][3], expected);
+  } finally { await wardx.shutdown(); }
+});
+
+test('throwing sync tracer cannot discard subsequent envelopes', async () => {
+  let calls = 0;
+  const { wardx, recorded } = await capturedClient({
+    maxEnvelopeItems: 1,
+    tracer: { sync(record) {
+      if (record.phase !== 'flush' || !record.ok) return;
+      if (++calls === 1) throw new Error('trace failed');
+      if (calls === 2) return Promise.reject(new Error('async trace failed'));
+    } }
+  });
+  try {
+    wardx.event('early');
+    wardx.conversion('buyer', 'purchase');
+    assert.deepEqual(await wardx.flush(), { ok: true });
+    assert.ok(calls > 1);
+    const events = recorded.envelopes.flatMap((e) => e.frames.flatMap((f) => f.events));
+    assert.deepEqual(events.map((row) => row[1]), ['early', 'retention.conversion']);
+  } finally { await wardx.shutdown(); }
+});
+
+test('a config update between envelopes filters only changed experiments without revisiting payloads', async () => {
+  const { wardx, recorded } = await capturedClient({ maxEnvelopeItems: 8 });
+  try {
+    const experiment = (id, value) => ({
+      id, enabled: true, allocation: 1, salt: 'stable', goalMetric: id,
+      variants: [{ key: 'a', weight: 1, values: { [id]: value } }]
+    });
+    const values = { changed: 0, kept: 0 };
+    wardx._core.applyConfig(1, { values, experiments: [experiment('changed', 1), experiment('kept', 1)] });
+    wardx.identify('user');
+    wardx.event('before');
+    await wardx._enqueueSnapshot();
+    wardx.config.get('changed', 0);
+    wardx.config.get('kept', 0);
+    let visits = 0;
+    wardx.event('sealed', { toJSON() { visits++; return { value: visits }; } });
+    await wardx._enqueueSnapshot();
+    const sealedVisits = visits;
+    const post = wardx._transport.post;
+    wardx._transport.post = async (body) => {
+      wardx._transport.post = post;
+      const response = await post(body);
+      response.json.configVersion = 2;
+      response.json.configContext = 'a'.repeat(16);
+      response.json.config = { values, experiments: [experiment('changed', 2), experiment('kept', 1)] };
+      return response;
+    };
+    assert.deepEqual(await wardx.flush(), { ok: false });
+    const events = recorded.envelopes.flatMap((e) => e.frames.flatMap((f) => f.events));
+    assert.deepEqual(events.map((row) => row[1]), ['before', 'experiment.exposure', 'sealed']);
+    assert.equal(events[1][2].experiment, 'kept');
+    assert.equal(visits, sealedVisits);
+    assert.deepEqual(await wardx.flush(), { ok: true });
+  } finally { await wardx.shutdown(); }
+});
+
+test('shutdown drains concurrent conversions and does not confirm writes after close', async () => {
+  const { wardx, recorded } = await capturedClient();
+  const { started, release } = blockNextPost(wardx);
+  wardx.event('first');
+  const closing = wardx.shutdown();
+  await started;
+  wardx.conversion('one', 'purchase');
+  const late = wardx.flush();
+  release();
+  await closing;
+  assert.deepEqual(await late, { ok: true });
+  assert.deepEqual(recorded.envelopes.flatMap((e) => e.frames.flatMap((f) => f.events.map((row) => row[1]))),
+    ['first', 'retention.conversion']);
+  wardx.conversion('two', 'purchase');
+  assert.deepEqual(await wardx.flush(), { ok: false });
+  assert.equal(recorded.closes, 1);
+});
+
+test('flush reports a cardinality drop once and delivers the admitted series', async () => {
+  const { wardx, recorded } = await capturedClient({ maxSeriesPerMetric: 1 });
+  try {
+    wardx.counter('purchase', { region: 'a' }).inc();
+    const rejected = wardx.counter('purchase', { region: 'b' });
+    rejected.inc();
+    assert.deepEqual(await wardx.flush(), { ok: false });
+    const rows = recorded.envelopes.flatMap((e) => e.frames.flatMap((f) => f.metrics.counters));
+    assert.deepEqual(rows.filter(([name]) => name === 'purchase'), [['purchase', { region: 'a' }, 1]]);
+    wardx.counter('purchase', { region: 'b' }).inc();
+    assert.deepEqual(await wardx.flush(), { ok: false });
+    rejected.add(2);
+    assert.deepEqual(await wardx.flush(), { ok: false });
+    assert.deepEqual(await wardx.flush(), { ok: true });
+  } finally { await wardx.shutdown(); }
+});
+
+test('queued flush sees a conversion lost during initial clock alignment', async () => {
+  const { wardx } = await capturedClient();
+  wardx._core._clockOffsetMs = null;
+  const { started, release } = blockNextPost(wardx);
+  try {
+    const first = wardx.flush();
+    await started;
+    wardx.conversion('buyer', 'purchase');
+    const next = wardx.flush();
+    const post = wardx._transport.post;
+    let rejected = 0;
+    wardx._transport.post = async (body) => {
+      const { frames } = JSON.parse(gunzipSync(body).toString());
+      if (frames.some((f) => f.events.some((e) => e[1] === 'retention.conversion'))) {
+        rejected++;
+        return { ok: false, status: 503, json: null };
+      }
+      return post(body);
+    };
+    release();
+    assert.deepEqual(await Promise.all([first, next]), [{ ok: false }, { ok: false }]);
+    assert.equal(rejected, 1);
+    assert.deepEqual(await wardx.flush(), { ok: true });
+  } finally {
+    release();
+    await wardx.shutdown();
+  }
+});
+
+test('queued flushes share later snapshot losses without failing the in-flight flush', async () => {
+  const { wardx, recorded } = await capturedClient({ maxBufferedEvents: 1 });
+  const { started, release } = blockNextPost(wardx);
+  try {
+    wardx.event('first');
+    const first = wardx.flush();
+    await started;
+    wardx.event('next');
+    wardx.event('overflow');
+    await wardx._enqueueSnapshot();
+    const next = wardx.flush();
+    const joined = wardx.flush();
+    release();
+    const results = await Promise.all([first, next, joined]);
+    assert.deepEqual(results, [{ ok: true }, { ok: false }, { ok: false }]);
+    assert.deepEqual(recorded.envelopes.slice(1).map((envelope) =>
+      envelope.frames.flatMap((frame) => frame.events.map((row) => row[1]))), [['first'], ['next']]);
+    assert.deepEqual(await wardx.flush(), { ok: true });
+  } finally {
+    release();
+    await wardx.shutdown();
+  }
+});
+
+test('a failed in-flight flush does not fail the next successful batch', async () => {
+  const { wardx } = await capturedClient();
+  const { started, release } = blockNextPost(wardx);
+  try {
+    wardx.event('lost');
+    const first = wardx.flush();
+    await started;
+    wardx.event('delivered');
+    const next = wardx.flush();
+    release({ ok: false, status: 503, json: null });
+    assert.deepEqual(await Promise.all([first, next]), [{ ok: false }, { ok: true }]);
+  } finally {
+    release();
+    await wardx.shutdown();
+  }
+});
+
+test('a failed background batch is reported once by the queued flush', async () => {
+  const { wardx } = await capturedClient();
+  const { started, release } = blockNextPost(wardx);
+  try {
+    wardx.event('lost');
+    await wardx._enqueueSnapshot();
+    const tick = wardx._enqueueSync({});
+    await started;
+    const next = wardx.flush();
+    release({ ok: false, status: 503, json: null });
+    assert.equal(await tick, false);
+    assert.deepEqual(await next, { ok: false });
+    assert.deepEqual(await wardx.flush(), { ok: true });
+  } finally {
+    release();
+    await wardx.shutdown();
+  }
+});
+
+test('flush requires an affirmative sync response even after clock alignment', async () => {
+  const { wardx } = await capturedClient();
+  try {
+    for (const json of [{ ok: false }, {}, null]) {
+      wardx._transport.post = async () => ({ ok: true, status: 200, json });
+      wardx.conversion('subject', 'purchase');
+      assert.deepEqual(await wardx.flush(), { ok: false });
+    }
+  } finally { await wardx.shutdown(); }
+});
+
+test('invalid sync config cannot poison the context sent on subsequent requests', async () => {
+  const { wardx, recorded } = await capturedClient();
+  const post = wardx._transport.post;
+  try {
+    wardx._transport.post = async () => ({
+      ok: true, status: 200,
+      json: { ok: true, serverTime: Date.now(), configVersion: 1, configContext: 'bad',
+        config: { values: { stale: true }, experiments: [] } }
+    });
+    assert.deepEqual(await wardx.flush(), { ok: false });
+    assert.equal(wardx.config.get('stale', false), false);
+    wardx._transport.post = post;
+    await wardx.flush();
+    assert.equal(recorded.envelopes.at(-1).configContext, undefined);
+  } finally { await wardx.shutdown(); }
+});
+
+test('flush reports log overflow and oversized metric rows', async () => {
+  const { wardx } = await capturedClient({ maxBufferedLogs: 1, maxFrameBytes: 1024 });
+  try {
+    wardx.log.info('first');
+    wardx.log.error('replacement');
+    assert.deepEqual(await wardx.flush(), { ok: false });
+    assert.deepEqual(await wardx.flush(), { ok: true });
+    wardx.histogram('large', { buckets: Array.from({ length: 400 }, (_, i) => i) }).observe(1);
+    assert.deepEqual(await wardx.flush(), { ok: false });
+  } finally { await wardx.shutdown(); }
+});
+
+test('tight envelope budgets split rows around metadata and report only unsendable rows', async () => {
+  const { wardx, recorded } = await capturedClient({ maxFrameBytes: 1024, maxEnvelopeBytes: 1100 });
+  try {
+    for (let i = 0; i < 4; i++) wardx.event('fits', { i, text: 'é'.repeat(150) });
+    assert.deepEqual(await wardx.flush(), { ok: true });
+    wardx.event('too.large', { text: 'x'.repeat(800) });
+    wardx.event('still.fits');
+    const result = await wardx.flush();
+    assert.ok(recorded.envelopes.every((e) => Buffer.byteLength(JSON.stringify(e)) <= 1100));
+    assert.deepEqual(result, { ok: false });
+    const events = recorded.envelopes.flatMap((e) => e.frames.flatMap((frame) => frame.events));
+    assert.deepEqual(events.map((row) => row[1]), ['fits', 'fits', 'fits', 'fits', 'still.fits']);
+  } finally { await wardx.shutdown(); }
+});
+
+test('growing attributes cannot push sealed frames over the envelope limit or block later frames', async () => {
+  const { wardx, recorded } = await capturedClient({ maxFrameBytes: 1024, maxEnvelopeBytes: 1100 });
+  try {
+    wardx.event('large', { text: 'x'.repeat(500) });
+    await wardx._enqueueSnapshot();
+    wardx.setAttributes({ text: 'x'.repeat(300) });
+    wardx.event('small');
+    assert.deepEqual(await wardx.flush(), { ok: false });
+    assert.ok(recorded.envelopes.every((e) => Buffer.byteLength(JSON.stringify(e)) <= 1100));
+    const events = recorded.envelopes.flatMap((e) => e.frames.flatMap((frame) => frame.events));
+    assert.deepEqual(events.map((row) => row[1]), ['small']);
+  } finally { await wardx.shutdown(); }
+});
+
+test('oversized metadata is never sent even with no pending frames', async () => {
+  const { wardx, recorded } = await capturedClient({ maxFrameBytes: 1024, maxEnvelopeBytes: 1100 });
+  try {
+    wardx.setAttributes({ text: 'x'.repeat(1000) });
+    assert.deepEqual(await wardx.flush(), { ok: false });
+    assert.equal(recorded.envelopes.length, 1);
+    wardx.setAttributes({});
+    await wardx.flush();
+    assert.ok(recorded.envelopes.length > 1);
+  } finally { await wardx.shutdown(); }
+});
 
 test('sending uses sealed snapshot JSON without revisiting event payloads', async () => {
   const { wardx, recorded } = await capturedClient();
@@ -530,13 +971,33 @@ test('snapshot storms stay bounded and shutdown waits for late measurements', as
   }
 });
 
+test('invalid attributes are reported without losing other rows', async () => {
+  const { wardx, recorded } = await capturedClient();
+  try {
+    wardx.event('invalid', { value: 1n });
+    wardx.log.info('invalid', { toJSON() { throw new Error('invalid log'); } });
+    wardx.conversion('buyer', 'purchase');
+    assert.deepEqual(await wardx.flush(), { ok: false });
+    const frames = recorded.envelopes.flatMap((e) => e.frames);
+    assert.deepEqual(frames.flatMap((f) => f.events.map((e) => e[1])), ['retention.conversion']);
+    assert.deepEqual(frames.flatMap((f) => f.logs), []);
+    const counters = frames.flatMap((f) => f.metrics.counters);
+    for (const name of ['wardx.internal.events_dropped', 'wardx.internal.logs_dropped']) {
+      assert.equal(counters.find((row) => row[0] === name)[2], 1);
+    }
+    assert.deepEqual(await wardx.flush(), { ok: true });
+  } finally { await wardx.shutdown(); }
+});
+
 test('failed async snapshots are discarded, counted and do not poison later flushes', async () => {
   const { wardx, recorded } = await capturedClient();
   try {
-    wardx.event('invalid-snapshot', { value: 1n });
-    await wardx.flush();
+    wardx.event('invalid-snapshot', {});
+    // Inject an encoding failure after the buffer has validated the attributes.
+    wardx._core.events.buf[0][2].value = 1n;
+    assert.deepEqual(await wardx.flush(), { ok: false });
     wardx.counter('recovered').inc();
-    await wardx.flush();
+    assert.deepEqual(await wardx.flush(), { ok: true });
     const frames = recorded.envelopes.at(-1).frames;
     const counters = frames.flatMap((frame) => frame.metrics.counters);
     assert.equal(counters.find((row) => row[0] === 'wardx.internal.frames_failed')[2], 1);

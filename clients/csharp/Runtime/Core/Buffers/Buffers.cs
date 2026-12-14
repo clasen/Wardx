@@ -1,8 +1,48 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace Wardx
 {
+    static class BufferedAttributes
+    {
+        public static IReadOnlyDictionary<string, object> Copy(IReadOnlyDictionary<string, object> values)
+        {
+            if (values == null) return null;
+            var copy = new Dictionary<string, object>(values.Count);
+            foreach (var pair in values) copy.Add(pair.Key, CopyValue(pair.Value));
+            return copy;
+        }
+
+        static object CopyValue(object value)
+        {
+            if (value is Enum member) return EnumNames.Resolve(member);
+            if (value is JsonNode node) return CopyValue(node.Native());
+            if (value is IReadOnlyDictionary<string, object> map) return Copy(map);
+            if (value is IDictionary<string, object> entries)
+            {
+                var copy = new Dictionary<string, object>(entries.Count);
+                foreach (var pair in entries) copy.Add(pair.Key, CopyValue(pair.Value));
+                return copy;
+            }
+            if (value is IDictionary dictionary)
+            {
+                var copy = new Dictionary<string, object>(dictionary.Count);
+                foreach (DictionaryEntry entry in dictionary)
+                    copy.Add(Convert.ToString(entry.Key, CultureInfo.InvariantCulture), CopyValue(entry.Value));
+                return copy;
+            }
+            if (value is IEnumerable items && !(value is string))
+            {
+                var copy = new List<object>();
+                foreach (var item in items) copy.Add(CopyValue(item));
+                return copy;
+            }
+            return value;
+        }
+    }
+
     public sealed class EventBuffer
     {
         readonly int _max;
@@ -19,16 +59,20 @@ namespace Wardx
 
         public int Length => _buf.Count;
 
-        public bool Push(string name, IReadOnlyDictionary<string, object> attrs)
+        public bool Push(string name, IReadOnlyDictionary<string, object> attrs) => PushOwned(name, BufferedAttributes.Copy(attrs), null);
+
+        internal bool PushOwned(string name, IReadOnlyDictionary<string, object> attrs, ExperimentAssignment assignment)
         {
             if (string.IsNullOrEmpty(name))
             {
                 throw new ArgumentException("event name must be a non-empty string");
             }
             if (_buf.Count >= _max) return false;
-            _buf.Add(new EventSample(Clock.UnixMs(), name, EnumNames.Normalize(attrs)));
+            _buf.Add(new EventSample(Clock.UnixMs(), name, attrs, assignment));
             return true;
         }
+
+        internal int RemoveWhere(Predicate<EventSample> predicate) => _buf.RemoveAll(predicate);
 
         public List<EventSample> Swap()
         {
@@ -44,8 +88,14 @@ namespace Wardx
         public readonly string Name;
         public readonly IReadOnlyDictionary<string, object> Attrs;
 
+        internal readonly ExperimentAssignment Assignment;
+
         public EventSample(long time, string name, IReadOnlyDictionary<string, object> attrs)
+            : this(time, name, attrs, null) { }
+
+        internal EventSample(long time, string name, IReadOnlyDictionary<string, object> attrs, ExperimentAssignment assignment)
         {
+            Assignment = assignment;
             Time = time;
             Name = name;
             Attrs = attrs;
@@ -69,6 +119,9 @@ namespace Wardx
         public int Length => _buf.Count;
 
         public bool Push(string level, string message, IReadOnlyDictionary<string, object> attrs)
+            => PushOwned(level, message, BufferedAttributes.Copy(attrs));
+
+        internal bool PushOwned(string level, string message, IReadOnlyDictionary<string, object> attrs)
         {
             if (!LogLevels.TryParse(level, out var parsed))
             {
@@ -78,7 +131,7 @@ namespace Wardx
             {
                 throw new ArgumentException("log message must be a non-empty string");
             }
-            var entry = new LogSample(Clock.UnixMs(), level, message, EnumNames.Normalize(attrs));
+            var entry = new LogSample(Clock.UnixMs(), level, message, attrs);
             if (_buf.Count < _max)
             {
                 _buf.Add(entry);

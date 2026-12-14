@@ -40,6 +40,7 @@ namespace Wardx.Tests
         public static void Run()
         {
             FailedSyncKeepsValuesUntilDelivered();
+            RetainedFramesRespectEnvelopeBudget();
             TransientRejectionRetriesFlight();
             PermanentRejectionDropsOnlyTheFlight();
             ValuesSurviveRestart();
@@ -49,6 +50,30 @@ namespace Wardx.Tests
             WritesAreBatched();
             CorruptFileStartsEmpty();
             RequiresRetainedPath();
+        }
+
+        static void RetainedFramesRespectEnvelopeBudget()
+        {
+            var path = TempPath();
+            var transport = new SwitchableTransport();
+            var options = Options(path);
+            options.MaxFrameBytes = 1024;
+            options.MaxEnvelopeBytes = 1100;
+            var client = WardxClient.Create(options, transport);
+            try
+            {
+                for (int i = 0; i < 20; i++) client.RetainedCounter("offline.matches", Dims.Of("mode", i)).Inc();
+                var flush = client.FlushAsync();
+                Wait(flush);
+                AssertX.True(flush.Result, "retained rows split without loss");
+                AssertX.Equal(20.0, DeliveredTotal(transport, "offline.matches"));
+                foreach (var json in transport.Jsons) AssertX.True(Encoding.UTF8.GetByteCount(json) <= 1100, "retained envelope fits");
+            }
+            finally
+            {
+                client.Stop();
+                Delete(path);
+            }
         }
 
         static void FailedSyncKeepsValuesUntilDelivered()

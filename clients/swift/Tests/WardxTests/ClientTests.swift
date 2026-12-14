@@ -2,7 +2,340 @@ import Foundation
 import Testing
 @testable import Wardx
 
+private final class ReentrantTracer: WardxTracer, @unchecked Sendable {
+    weak var client: WardxClient?
+
+    func event(_ record: EventRecord) {
+        client?.counter("from.tracer").inc()
+    }
+
+    func measure(_ record: MeasureRecord) {
+        client?.log.info("measured")
+    }
+
+    func log(_ record: LogRecord) {
+        _ = client?.config.get("flag", false)
+    }
+}
+
+private struct ReentrantConfig: ConfigValue {
+    let decoded: Bool
+
+    init() { decoded = false }
+    init?(configValue: JSONValue) {
+        guard let client = Thread.current.threadDictionary["wardx.test.client"] as? WardxClient else { return nil }
+        client.counter("config.read").inc()
+        decoded = true
+    }
+}
+
 struct SyncTests {
+    @Test func customConfigCanUseTheSameClient() throws {
+        let client = try aligned(testOptions(), MemoryTransport())
+        try client.core!.applyConfig(version: 1, values: ["flag": .number(1)], experiments: [])
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            Thread.current.threadDictionary["wardx.test.client"] = client
+            defer { Thread.current.threadDictionary.removeObject(forKey: "wardx.test.client") }
+            if client.config.get("flag", ReentrantConfig()).decoded { finished.signal() }
+        }
+        try #require(finished.wait(timeout: .now() + 2) == .success)
+        client.stop()
+    }
+
+    @Test(arguments: [false, true]) func lostExposure(evict: Bool) async throws {
+        let transport = StallingTransport(failFirst: !evict)
+        let client = try aligned(testOptions { if evict { $0.maxPendingFrames = 1 } }, transport)
+        defer { client.stop() }
+        try client.core!.applyConfig(version: 1, values: ["message.delayMs": .number(1000)], experiments: [messageDelay()])
+        client.identify("one")
+        _ = client.config.get("message.delayMs", 0)
+        await client.enqueueSnapshot().value
+        let first = evict ? nil : client.enqueueSync(SyncFlags(flush: true))
+        if !evict { await transport.waitStarted() }
+        client.experiment.goal("message.sent")
+        client.conversion("one", goal: "purchase")
+        if !evict { await client.enqueueSnapshot().value }
+        transport.releasePost()
+        if let first { #expect(await first.value == false) }
+        #expect(await client.flush() == false)
+        let sent = try #require(transport.jsons.last)
+        #expect(!sent.contains("experiment.goal"))
+        #expect(sent.contains("retention.conversion"))
+        _ = client.config.get("message.delayMs", 0)
+        client.experiment.goal("message.sent")
+        #expect(await client.flush())
+        let next = try #require(transport.jsons.last)
+        #expect(next.contains("experiment.exposure"))
+        #expect(next.contains("experiment.goal"))
+    }
+
+    @Test func repeatedCardinalityLoss() async throws {
+        let client = try aligned(testOptions { $0.maxSeriesPerMetric = 1 }, MemoryTransport())
+        defer { client.stop() }
+        client.counter("purchases").inc()
+        let rejected = client.counter("purchases", ["region": "b"])
+        rejected.inc()
+        #expect(await client.flush() == false)
+        client.counter("purchases", ["region": "b"]).inc()
+        #expect(await client.flush() == false)
+        rejected.add(2)
+        #expect(await client.flush() == false)
+        #expect(await client.flush())
+    }
+
+    @Test func tracerCanUseTheSameClient() throws {
+        let tracer = ReentrantTracer()
+        let client = try aligned(testOptions { $0.tracer = tracer }, MemoryTransport())
+        tracer.client = client
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            client.event("first")
+            finished.signal()
+        }
+        try #require(finished.wait(timeout: .now() + 2) == .success)
+        defer { client.stop() }
+        let batch = try client.core!.snapshotFrame()
+        #expect(batch.frames.flatMap(\.counters).contains { $0.name == "from.tracer" })
+        #expect(batch.frames.flatMap(\.logs).contains { $0.message == "measured" })
+    }
+
+    @Test func experimentDelivery() async throws {
+        let transport = MemoryTransport()
+        let client = try aligned(testOptions { $0.maxBufferedEvents = 3 }, transport)
+        defer { client.stop() }
+        let values: [String: JSONValue] = ["message.delayMs": .number(1000)]
+        try client.core!.applyConfig(version: 1, values: values, experiments: [messageDelay()])
+        client.identify("one")
+        for _ in 0..<3 { client.event("fill") }
+        _ = client.config.get("message.delayMs", 0)
+        #expect(await client.flush() == false)
+        _ = client.config.get("message.delayMs", 0)
+        client.experiment.goal("message.sent")
+        client.conversion("one", goal: "purchase")
+        #expect(await client.flush())
+        let sent = try #require(transport.jsons.last)
+        #expect(sent.contains("experiment.exposure"))
+        #expect(sent.contains("experiment.goal"))
+        #expect(sent.contains("retention.conversion"))
+
+        client.identify("two")
+        _ = client.config.get("message.delayMs", 0)
+        client.experiment.goal("message.sent")
+        client.conversion("two", goal: "purchase")
+        await client.enqueueSnapshot().value
+        try client.core!.applyConfig(version: 2, values: values, experiments: [])
+        #expect(await client.flush() == false)
+        let refreshed = try #require(transport.jsons.last)
+        #expect(!refreshed.contains("experiment.exposure"))
+        #expect(!refreshed.contains("experiment.goal"))
+        #expect(refreshed.contains("retention.conversion"))
+        #expect(await client.flush())
+    }
+
+    @Test func shutdownDrainsConcurrentWrites() async throws {
+        let transport = StallingTransport(failFirst: false)
+        let client = try aligned(testOptions(), transport)
+        client.event("first")
+        let closing = Task { await client.shutdown() }
+        await transport.waitStarted()
+        client.conversion("one", goal: "purchase")
+        let late = client.enqueueSync(SyncFlags(flush: true))
+        transport.releasePost()
+        await closing.value
+        #expect(await late.value)
+        #expect(transport.jsons.filter { $0.contains("retention.conversion") }.count == 1)
+        client.conversion("two", goal: "purchase")
+        #expect(await client.flush() == false)
+        #expect(transport.closeCount == 1)
+    }
+
+    @Test func retainedDuringSnapshot() async throws {
+        let path = temporaryPath("retained.json")
+        let transport = StallingTransport(failFirst: false)
+        let client = try aligned(testOptions { $0.retainedPath = path }, transport)
+        defer {
+            client.stop()
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        client.retainedCounter("offline.stored").inc()
+        client.event("first")
+        let flush = Task { await client.flush() }
+        await transport.waitStarted()
+        client.event("second")
+        let frame = try #require(client.core!.captureFrameIfDirty())
+        transport.releasePost()
+        #expect(await flush.value == false)
+        try client.core!.commitSnapshot(FrameBuilder.split(frame, maxFrameBytes: 65000, maxFrameRows: 100))
+        #expect(await client.flush())
+        #expect(transport.jsons.filter { $0.contains("offline.stored") }.count == 1)
+    }
+
+    @Test(arguments: [false, true]) func queuedFlushSeesSharedRejection(retained: Bool) async throws {
+        let path = temporaryPath("retained.json")
+        let options = testOptions { if retained { $0.retainedPath = path } }
+        let target = retained ? "offline.late" : "retention.conversion"
+        let transport = StallingTransport(failFirst: false, rejectContaining: target)
+        let client = try retained ? aligned(options, transport) : WardxClient.create(options, transport: transport)
+        defer {
+            client.stop()
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        if retained { client.event("before") }
+        let first = client.enqueueSync(SyncFlags(flush: true))
+        await transport.waitStarted()
+        if retained { client.retainedCounter(target).inc() }
+        else { client.conversion("buyer", goal: "purchase") }
+        let next = client.enqueueSync(SyncFlags(flush: true))
+        transport.releasePost()
+        #expect(await first.value == false)
+        #expect(await next.value == false)
+        #expect(await client.flush())
+        #expect(transport.jsons.filter { $0.contains(target) }.count == 1)
+    }
+
+    @Test func sharedRetainedDeliveryDoesNotInheritEarlierLoss() async throws {
+        let path = temporaryPath("retained.json")
+        let transport = StallingTransport(failFirst: false)
+        let client = try aligned(testOptions {
+            $0.retainedPath = path
+            $0.maxBufferedEvents = 1
+        }, transport)
+        defer {
+            client.stop()
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        client.event("first")
+        client.event("overflow")
+        let first = client.enqueueSync(SyncFlags(flush: true))
+        await transport.waitStarted()
+        client.retainedCounter("offline.late").inc()
+        let next = client.enqueueSync(SyncFlags(flush: true))
+        transport.releasePost()
+        #expect(await first.value == false)
+        #expect(await next.value)
+        #expect(transport.jsons.filter { $0.contains("offline.late") }.count == 1)
+    }
+
+    @Test(arguments: [1, 2]) func stoppedClientCannotOverwriteRetainedFile(stallAt: Int) async throws {
+        let path = temporaryPath("retained.json")
+        let options = testOptions { $0.retainedPath = path }
+        let transport = StallingTransport(failFirst: false, stallAt: stallAt)
+        let old = try aligned(options, transport)
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        old.retainedCounter("offline.old").inc()
+        let sending = old.enqueueSync(SyncFlags(flush: true))
+        await transport.waitStarted()
+        #expect(transport.jsons[stallAt - 1].contains("offline.old") == (stallAt == 2))
+        old.stop()
+        let next = try aligned(options, MemoryTransport())
+        next.retainedCounter("offline.new").inc()
+        next.stop()
+        transport.releasePost()
+        _ = await sending.value
+        let recorded = MemoryTransport()
+        let restored = try aligned(options, recorded)
+        defer { restored.stop() }
+        #expect(await restored.flush())
+        #expect(recorded.jsons.filter { $0.contains("offline.new") }.count == 1)
+    }
+
+    @Test func growingAttributesPreserveLaterFrames() async throws {
+        let transport = MemoryTransport()
+        let client = try aligned(testOptions {
+            $0.maxFrameBytes = 1024
+            $0.maxEnvelopeBytes = 1100
+        }, transport)
+        defer { client.stop() }
+        client.event("large", ["text": WardxValue(String(repeating: "x", count: 500))])
+        await client.enqueueSnapshot().value
+        client.setAttributes(["text": WardxValue(String(repeating: "x", count: 300))])
+        client.conversion("buyer", goal: "purchase")
+        #expect(await client.flush() == false)
+        #expect(transport.jsons.allSatisfy { $0.utf8.count <= 1100 && !$0.contains("large") })
+        #expect(transport.jsons.filter { $0.contains("retention.conversion") }.count == 1)
+        #expect(await client.flush())
+    }
+
+    @Test func queuedFlushOwnsLaterLosses() async throws {
+        let transport = StallingTransport()
+        let client = try aligned(testOptions { $0.maxBufferedEvents = 1 }, transport)
+        defer { client.stop() }
+        client.event("first")
+        let first = client.enqueueSync(SyncFlags(flush: true))
+        await transport.waitStarted()
+        client.event("next")
+        client.event("overflow")
+        await client.enqueueSnapshot().value
+        let next = client.enqueueSync(SyncFlags(flush: true))
+        transport.releasePost()
+        _ = await first.value
+        #expect(await next.value == false)
+        #expect(await client.flush())
+    }
+
+    @Test func invalidAcknowledgementsFailTheSync() async throws {
+        for text in ["", "{}", "{\"ok\":false}", "not JSON", MemoryTransport.ok(
+            "\"configVersion\":1,\"configContext\":\"bad\",\"config\":{\"values\":{},\"experiments\":[]}"
+        ).text!] {
+            let client = try aligned(testOptions(), MemoryTransport { _, _ in SyncResult(ok: true, status: 200, text: text) })
+            client.event("purchase")
+            #expect(await client.flush() == false)
+            #expect(client.core!.internalMetrics.framesFailed == 1)
+            #expect(client.core!.internalMetrics.framesSent == 0)
+            client.stop()
+        }
+    }
+
+    @Test func flushReportsLossesAndRecovers() async throws {
+        let transport = MemoryTransport()
+        let client = try aligned(testOptions {
+            $0.maxBufferedLogs = 1
+            $0.maxBufferedEvents = 1
+            $0.maxFrameBytes = 1024
+        }, transport)
+        defer { client.stop() }
+        client.log.info("first")
+        client.log.error("replacement")
+        #expect(await client.flush() == false)
+        #expect(await client.flush())
+        client.event("first")
+        client.event("overflow")
+        #expect(await client.flush() == false)
+        client.event("large", ["text": WardxValue(String(repeating: "x", count: 2000))])
+        #expect(await client.flush() == false)
+        transport.respond = { _, _ in SyncResult(ok: false, status: 503, text: nil) }
+        client.event("lost")
+        await client.enqueueSnapshot().value
+        _ = await client.enqueueSync(SyncFlags()).value
+        transport.respond = { _, _ in MemoryTransport.ok() }
+        #expect(await client.flush() == false)
+        #expect(await client.flush())
+    }
+
+    @Test func tightEnvelopeBudgetsIncludeMetadataAndReportLosses() async throws {
+        let transport = MemoryTransport()
+        let client = try aligned(testOptions {
+            $0.maxFrameBytes = 1024
+            $0.maxEnvelopeBytes = 1100
+            $0.maxBufferedLogs = 1
+        }, transport)
+        defer { client.stop() }
+        client.log.info("first")
+        client.log.error("replacement")
+        client.event("oversized", ["text": WardxValue(String(repeating: "x", count: 800))])
+        client.event("purchase")
+        await client.flush()
+        let sent = transport.jsons.joined()
+        #expect(sent.contains("purchase") && !sent.contains("oversized"))
+        #expect(sent.contains("wardx.internal.frame_rows_dropped") && sent.contains("wardx.internal.logs_dropped"))
+        #expect(transport.jsons.allSatisfy { $0.utf8.count <= 1100 })
+        let count = transport.jsons.count
+        client.setAttributes(["text": WardxValue(String(repeating: "x", count: 1000))])
+        await client.flush()
+        #expect(transport.jsons.count == count)
+    }
+
     @Test func envelopeCarriesTheSwiftIdentity() async throws {
         let transport = MemoryTransport()
         let client = try aligned(testOptions { $0.attributes = ["tier": 2] }, transport)
@@ -154,9 +487,9 @@ struct SyncTests {
         client.event("pending-at-shutdown")
         #expect(transport.jsons.count == 1)
         let shutdown = Task { await client.shutdown() }
-        transport.releaseFirst()
-        await first.value
-        await pending.value
+        transport.releasePost()
+        #expect(await first.value == false)
+        #expect(await pending.value)
         await shutdown.value
         let envelopes = transport.jsons
         #expect(envelopes.count == 3)
@@ -175,7 +508,7 @@ struct SyncTests {
         client.counter("before.pause").inc()
         let flush = client.suspend()
         let paused = Clock.unixMs()
-        await flush.value
+        #expect(await flush.value)
         #expect(transport.jsons.count == 1)
         let cut = try #require(try frames(transport.jsons[0]).first)
         #expect(cut["to"]!.numberValue! <= Double(paused))
@@ -231,7 +564,7 @@ struct SyncTests {
         client.identify("user")
         #expect(client.config.get("key", "fallback") == "fallback")
         client.experiment.goal("g")
-        await client.flush()
+        #expect(await client.flush())
         await client.shutdown()
         client.stop()
         #expect(transport.jsons.isEmpty)
@@ -268,6 +601,26 @@ final class MisuseLog: @unchecked Sendable {
 }
 
 struct ConfigCacheTests {
+    @Test func invalidCacheAllowsRecovery() async throws {
+        let path = temporaryPath("config.json")
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let snapshot = MemoryTransport.ok(Self.snapshot).text!
+        for invalid in [
+            snapshot.replacingOccurrences(of: "eb73e4a74e3c94df", with: "bad"),
+            snapshot.replacingOccurrences(of: "\"configVersion\":13", with: "\"configVersion\":-1"),
+            snapshot.replacingOccurrences(of: "\"ok\":true", with: "\"ok\":false")
+        ] {
+            ConfigCache.save(invalid, to: path)
+            let client = try WardxClient.create(testOptions { $0.configPath = path }, transport: MemoryTransport { _, _ in
+                MemoryTransport.ok(Self.snapshot)
+            })
+            #expect(client.config.get("feature.enabled", false) == false)
+            await client.flush()
+            #expect(client.config.get("feature.enabled", false))
+            client.stop()
+        }
+    }
+
     static let snapshot = "\"configVersion\":13,\"configContext\":\"eb73e4a74e3c94df\",\"config\":{\"values\":{\"feature.enabled\":true,\"ratio\":1.5},\"experiments\":[]}"
 
     @Test func snapshotSurvivesOfflineRestart() async throws {
@@ -302,6 +655,54 @@ struct ConfigCacheTests {
 }
 
 struct RetainedTests {
+    @Test(arguments: [413, 503]) func partialDeliverySurvivesRestart(status: Int) async throws {
+        let path = temporaryPath("retained.json")
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let options = testOptions {
+            $0.retainedPath = path
+            $0.maxEnvelopeItems = 1
+        }
+        let transport = MemoryTransport { _, body in
+            body.contains("offline.b") ? SyncResult(ok: false, status: status, text: nil) : MemoryTransport.ok()
+        }
+        let client = try aligned(options, transport)
+        client.retainedCounter("offline.a").inc()
+        client.retainedCounter("offline.b").inc()
+        client.retainedDistinct("offline.c").add("one")
+        #expect(await client.flush() == false)
+        client.stop()
+        let next = MemoryTransport()
+        let restored = try aligned(options, next)
+        defer { restored.stop() }
+        #expect(await restored.flush())
+        let sent = next.jsons.joined()
+        #expect(!sent.contains("offline.a"))
+        #expect(sent.contains("offline.b") == (status == 503))
+        #expect(sent.contains("offline.c"))
+        next.clear()
+        #expect(await restored.flush())
+        #expect(!next.jsons.joined().contains("offline."))
+    }
+
+    @Test func retainedFramesRespectEnvelopeBudget() async throws {
+        let path = temporaryPath("retained.json")
+        let transport = MemoryTransport()
+        let client = try aligned(testOptions {
+            $0.retainedPath = path
+            $0.maxFrameBytes = 1024
+            $0.maxEnvelopeBytes = 1100
+        }, transport)
+        defer {
+            client.stop()
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        for index in 0..<20 { client.retainedCounter("offline.matches", ["mode": WardxValue(index)]).inc() }
+        #expect(await client.flush())
+        let rows = try transport.jsons.flatMap(frames).flatMap { $0["metrics"]?["counters"]?.arrayValue ?? [] }
+        #expect(rows.filter { $0.arrayValue?.first == .string("offline.matches") }.count == 20)
+        #expect(transport.jsons.allSatisfy { $0.utf8.count <= 1100 })
+    }
+
     @Test func failedSyncKeepsValuesUntilDelivered() async throws {
         let path = temporaryPath("retained.json")
         let transport = MemoryTransport { index, _ in

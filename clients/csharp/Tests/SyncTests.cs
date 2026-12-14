@@ -13,7 +13,7 @@ namespace Wardx.Tests
     sealed class MemoryTransport : ISyncTransport
     {
         public string LastJson;
-        public string Response = "{\"ok\":true,\"configVersion\":13,\"config\":{\"values\":{\"message.delayMs\":1000},\"experiments\":[]}}";
+        public string Response = "{\"ok\":true,\"configVersion\":13,\"configContext\":\"eb73e4a74e3c94df\",\"config\":{\"values\":{\"message.delayMs\":1000},\"experiments\":[]}}";
         public int PostCount;
         public int CloseCount;
 
@@ -42,6 +42,8 @@ namespace Wardx.Tests
     {
         public readonly List<string> Jsons = new List<string>();
         public int FailAt;
+        public int FailureStatus = 503;
+        public string Response;
 
         public Task<SyncResult> PostAsync(byte[] gzippedBody, CancellationToken cancellationToken)
         {
@@ -52,7 +54,8 @@ namespace Wardx.Tests
                 gzip.CopyTo(output);
                 Jsons.Add(Encoding.UTF8.GetString(output.ToArray()));
             }
-            if (Jsons.Count == FailAt) return Task.FromResult(new SyncResult(false, 503, null));
+            if (Jsons.Count == FailAt) return Task.FromResult(new SyncResult(false, FailureStatus, null));
+            if (Response != null) return Task.FromResult(new SyncResult(true, 200, Response));
             return Task.FromResult(new SyncResult(true, 200, ServerResponses.Stamp("{\"ok\":true,\"configVersion\":0}")));
         }
 
@@ -108,6 +111,10 @@ namespace Wardx.Tests
         public readonly TaskCompletionSource<bool> Started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource<bool> Release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly List<string> Envelopes = new List<string>();
+        public bool FailFirst = true;
+        public int StallAt = 1;
+        public string RejectContaining;
+        public Action OnClose;
         public int MaxActive;
         public int CloseCount;
         int _active;
@@ -115,28 +122,35 @@ namespace Wardx.Tests
         public async Task<SyncResult> PostAsync(byte[] body, CancellationToken token)
         {
             var active = Interlocked.Increment(ref _active);
-            bool first;
+            int index;
             lock (Envelopes)
             {
                 MaxActive = Math.Max(MaxActive, active);
                 using (var input = new MemoryStream(body))
                 using (var gzip = new GZipStream(input, CompressionMode.Decompress))
                 using (var reader = new StreamReader(gzip)) Envelopes.Add(reader.ReadToEnd());
-                first = Envelopes.Count == 1;
+                index = Envelopes.Count;
             }
             try
             {
-                if (first)
+                if (index == StallAt)
                 {
                     Started.TrySetResult(true);
                     using (token.Register(() => Release.TrySetCanceled())) await Release.Task.ConfigureAwait(false);
                 }
-                return new SyncResult(!first, first ? 503 : 200, ServerResponses.Stamp("{\"ok\":true,\"configVersion\":0}"));
+                if (RejectContaining != null && Envelopes[index - 1].Contains(RejectContaining))
+                    return new SyncResult(false, 413, null);
+                var fail = index == 1 && FailFirst;
+                return new SyncResult(!fail, fail ? 503 : 200, ServerResponses.Stamp("{\"ok\":true,\"configVersion\":0}"));
             }
             finally { Interlocked.Decrement(ref _active); }
         }
 
-        public void Close() { CloseCount++; }
+        public void Close()
+        {
+            CloseCount++;
+            OnClose?.Invoke();
+        }
     }
 
     sealed class SkewedServerTransport : ISyncTransport
@@ -247,6 +261,7 @@ namespace Wardx.Tests
                 AssertX.Equal(7, client.Config.Get(name, 7), "enum config fallback");
                 client.AggregateTick();
                 AssertX.True(client.FlushAsync().IsCompletedSuccessfully, "disabled flush completes immediately");
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "disabled flush succeeds");
                 AssertX.True(client.ShutdownAsync().IsCompletedSuccessfully, "disabled shutdown completes immediately");
                 client.Stop();
                 client.Dispose();
@@ -264,6 +279,28 @@ namespace Wardx.Tests
         public static void Run()
         {
             DisabledClient();
+            InvalidResponsesFail();
+            TightEnvelopes();
+            FlushReportsLosses();
+            LostExposure(false);
+            LostExposure(true);
+            RepeatedCardinalityLoss();
+            BufferedAttributes();
+            TracerCanFlush();
+            RetainedDelivery();
+            ExperimentDelivery();
+            ShutdownDrainsConcurrentWrites();
+            RetainedDuringSnapshot();
+            QueuedFlushOwnsLaterLosses();
+            QueuedFlushSeesSharedRejection(false);
+            QueuedFlushSeesSharedRejection(true);
+            SharedRetainedDeliveryDoesNotInheritEarlierLoss();
+            StoppedClientCannotOverwriteRetainedFile(1);
+            StoppedClientCannotOverwriteRetainedFile(2);
+            GrowingAttributesPreserveLaterFrames();
+            ThrowingSyncTracerCannotReplayRetained();
+            TraceCanWaitForFlush(true);
+            TraceCanWaitForFlush(false);
             ConditionalConfig();
             SnapshotsReleaseTheMeasurementLock();
             SnapshotFailureRecovers();
@@ -349,7 +386,8 @@ namespace Wardx.Tests
                 var attrs = new ObservedDimensions();
                 var counter = client.Counter("snapshot.operations");
                 counter.Inc();
-                client.Event("snapshot.probe", attrs);
+                // Instrument the owned row so the probe runs during splitting, after input capture.
+                client.Core.PushOwnedEvent("snapshot.probe", attrs);
                 attrs.OnEnumerate = () =>
                 {
                     AssertX.True(Thread.CurrentThread.ManagedThreadId != callerThread, "snapshot serialization runs off caller thread");
@@ -403,7 +441,7 @@ namespace Wardx.Tests
             try
             {
                 var attrs = new ObservedDimensions();
-                client.Event("invalid-snapshot", attrs);
+                client.Core.PushOwnedEvent("invalid-snapshot", attrs);
                 attrs.OnEnumerate = () => throw new InvalidOperationException("snapshot encoding failed");
                 Wait(client.FlushAsync());
                 client.Counter("recovered").Inc();
@@ -570,6 +608,7 @@ namespace Wardx.Tests
                 AssertX.True(ReferenceEquals(shutdown, client.FlushAsync()), "late flush joins shutdown instead of queuing after close");
                 transport.Release.TrySetResult(true);
                 Wait(Task.WhenAll(first, pending, shutdown));
+                AssertX.True(!first.Result && pending.Result, "each queued sync reports its own delivery");
                 AssertX.Equal(3, transport.Envelopes.Count, "active, coalesced and final sync only");
                 AssertX.Equal(1, transport.MaxActive, "one active send");
                 AssertX.Equal(1, transport.CloseCount, "close after drain only once");
@@ -679,6 +718,554 @@ namespace Wardx.Tests
                 AssertX.True(client.Core.Internal.FramesFailed >= 1, "contract violation is counted");
             }
             finally { Wait(client.ShutdownAsync()); }
+        }
+
+        static void InvalidResponsesFail()
+        {
+            foreach (var response in new[] { "", "{}", "{\"ok\":false}", "not JSON",
+                ServerResponses.Stamp("{\"ok\":true,\"configVersion\":1,\"configContext\":\"bad\",\"config\":{\"values\":{},\"experiments\":[]}}") })
+            {
+                var transport = new RecordingTransport { Response = response };
+                var client = Aligned(Options(5000), transport);
+                try
+                {
+                    client.Event("purchase");
+                    var flush = client.FlushAsync();
+                    Wait(flush);
+                    AssertX.True(!flush.Result, "invalid acknowledgement fails flush");
+                    AssertX.Equal(1.0, client.Core.Internal.FramesFailed, "2xx requires an acknowledgement");
+                    AssertX.Equal(0.0, client.Core.Internal.FramesSent);
+                }
+                finally { client.Stop(); }
+            }
+        }
+
+        static void LostExposure(bool evict)
+        {
+            var options = Options(5000);
+            if (evict) options.MaxPendingFrames = 1;
+            var transport = new SlowTransport { FailFirst = !evict };
+            var client = Aligned(options, transport);
+            try
+            {
+                client.Core.ApplyConfig(1, new Dictionary<string, object> { ["message.delayMs"] = 1000 },
+                    new List<ExperimentDefinition> { Fixtures.MessageDelay() });
+                client.Identify("one");
+                client.Config.Get("message.delayMs", 0);
+                Wait(client.EnqueueSnapshot());
+                var first = evict ? null : client.FlushAsync();
+                if (!evict) Wait(transport.Started.Task);
+                client.Experiment.Goal("message.sent");
+                client.Conversion("one", "purchase");
+                if (!evict) Wait(client.EnqueueSnapshot());
+                transport.Release.TrySetResult(true);
+                if (!evict) AssertX.True(!first.GetAwaiter().GetResult(), "exposure failed");
+                AssertX.True(!client.FlushAsync().GetAwaiter().GetResult(), "lost evidence reported");
+                var sent = transport.Envelopes[transport.Envelopes.Count - 1];
+                AssertX.True(!sent.Contains("experiment.goal") && sent.Contains("retention.conversion"), "no orphan goal");
+                client.Config.Get("message.delayMs", 0);
+                client.Experiment.Goal("message.sent");
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "new exposure succeeds");
+                sent = transport.Envelopes[transport.Envelopes.Count - 1];
+                AssertX.True(sent.Contains("experiment.goal") && sent.Contains("experiment.exposure"), "fresh evidence");
+            }
+            finally
+            {
+                transport.Release.TrySetResult(true);
+                client.Stop();
+            }
+        }
+
+        static void RepeatedCardinalityLoss()
+        {
+            var options = Options(5000);
+            options.MaxSeriesPerMetric = 1;
+            var client = Aligned(options, new RecordingTransport());
+            try
+            {
+                client.Counter("purchases").Inc();
+                var dims = new Dictionary<string, object> { ["region"] = "b" };
+                var rejected = client.Counter("purchases", dims);
+                rejected.Inc();
+                AssertX.True(!client.FlushAsync().GetAwaiter().GetResult(), "initial rejection");
+                client.Counter("purchases", dims).Inc();
+                AssertX.True(!client.FlushAsync().GetAwaiter().GetResult(), "repeated rejection");
+                rejected.Add(2);
+                AssertX.True(!client.FlushAsync().GetAwaiter().GetResult(), "cached rejection");
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "clean window");
+            }
+            finally { client.Stop(); }
+        }
+
+        static void BufferedAttributes()
+        {
+            var transport = new RecordingTransport();
+            var client = Aligned(Options(5000), transport);
+            try
+            {
+                var nested = new List<object> { "original" };
+                var attrs = new Dictionary<string, object> { ["items"] = nested };
+                client.Event("one", attrs);
+                client.Log.Info("one", attrs);
+                nested[0] = "changed";
+                Wait(client.EnqueueSnapshot());
+                attrs.Clear();
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "delivery");
+                var frame = Json.Parse(transport.Jsons[0])["frames"].ArrayValue[0];
+                AssertX.Equal("original", frame["events"].ArrayValue[0].ArrayValue[2]["items"].ArrayValue[0].StringValue, "event copy");
+                AssertX.Equal("original", frame["logs"].ArrayValue[0].ArrayValue[3]["items"].ArrayValue[0].StringValue, "log copy");
+            }
+            finally { client.Stop(); }
+        }
+
+        sealed class FlushTracer : TracerBase
+        {
+            public WardxClient Client;
+            public int Completed;
+            void Flush()
+            {
+                var task = Client.FlushAsync();
+                if (task.Wait(2000) && task.Result) Completed++;
+            }
+            public override void Event(EventRecord record) => Flush();
+            public override void Measure(MeasureRecord record) => Flush();
+            public override void Log(LogRecord record) => Flush();
+        }
+
+        static void TracerCanFlush()
+        {
+            var options = Options(5000);
+            var tracer = new FlushTracer();
+            options.Tracer = tracer;
+            var client = tracer.Client = Aligned(options, new RecordingTransport());
+            try
+            {
+                client.Event("one");
+                client.Counter("count").Inc();
+                client.Log.Info("two");
+                AssertX.Equal(3, tracer.Completed, "callbacks can wait for flush outside the lock");
+            }
+            finally { client.Stop(); }
+        }
+
+        sealed class ThrowOnceTracer : TracerBase
+        {
+            public readonly TaskCompletionSource<bool> Called = new TaskCompletionSource<bool>();
+            public override void Frame(FrameRecord record)
+            {
+                if (!Called.TrySetResult(true)) return;
+                throw new InvalidOperationException("tracer failed");
+            }
+        }
+
+        static void RetainedDelivery()
+        {
+            foreach (var status in new[] { 413, 503, 0 })
+            {
+                var options = Options(5000);
+                options.RetainedPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+                options.MaxEnvelopeItems = 1;
+                if (status == 0) options.Tracer = new ThrowOnceTracer();
+                var transport = new RecordingTransport { FailAt = status == 0 ? 0 : 3, FailureStatus = status };
+                var client = Aligned(options, transport);
+                try
+                {
+                    client.RetainedCounter("offline.a").Inc();
+                    client.RetainedCounter("offline.b").Inc();
+                    client.RetainedDistinct("offline.c").Add("one");
+                    var delivered = client.FlushAsync().GetAwaiter().GetResult();
+                    AssertX.Equal(status == 0, delivered, "only transport rejection fails delivery");
+                    if (status == 0) Wait(((ThrowOnceTracer)options.Tracer).Called.Task);
+                    else
+                    {
+                        client.Stop();
+                        transport = new RecordingTransport();
+                        client = Aligned(options, transport);
+                    }
+                    AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "remaining values delivered");
+                    var sent = string.Join("", transport.Jsons);
+                    AssertX.Equal(status == 0, sent.Contains("offline.a"), "accepted prefix stays committed");
+                    AssertX.Equal(status != 413, sent.Contains("offline.b"), "permanent rejection only drops this envelope");
+                    AssertX.True(sent.Contains("offline.c"), "unattempted distinct survives");
+                    transport.Jsons.Clear();
+                    AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "following flush succeeds");
+                    AssertX.True(!string.Join("", transport.Jsons).Contains("offline."), "no retained rows replayed");
+                }
+                finally
+                {
+                    client.Stop();
+                    File.Delete(options.RetainedPath);
+                }
+            }
+        }
+
+        static void ExperimentDelivery()
+        {
+            var options = Options(5000);
+            options.MaxBufferedEvents = 3;
+            var transport = new RecordingTransport();
+            var client = Aligned(options, transport);
+            try
+            {
+                var values = new Dictionary<string, object> { ["message.delayMs"] = 1000 };
+                client.Core.ApplyConfig(1, values, new List<ExperimentDefinition> { Fixtures.MessageDelay() });
+                client.Identify("one");
+                for (var i = 0; i < 3; i++) client.Event("fill");
+                client.Config.Get("message.delayMs", 0);
+                AssertX.True(!client.FlushAsync().GetAwaiter().GetResult(), "full buffer loses the exposure");
+                client.Config.Get("message.delayMs", 0);
+                client.Experiment.Goal("message.sent");
+                client.Conversion("one", "purchase");
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "second read can expose");
+                var sent = transport.Jsons[1];
+                AssertX.True(sent.Contains("experiment.exposure") && sent.Contains("experiment.goal")
+                    && sent.Contains("retention.conversion"), "goal has its exposure");
+
+                client.Identify("two");
+                client.Config.Get("message.delayMs", 0);
+                client.Experiment.Goal("message.sent");
+                client.Conversion("two", "purchase");
+                Wait(client.EnqueueSnapshot());
+                client.Core.ApplyConfig(2, values, new List<ExperimentDefinition>());
+                AssertX.True(!client.FlushAsync().GetAwaiter().GetResult(), "stale sealed events reported");
+                sent = transport.Jsons[2];
+                AssertX.True(!sent.Contains("experiment.exposure") && !sent.Contains("experiment.goal")
+                    && sent.Contains("retention.conversion"), "unrelated conversion survives");
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "loss reported once");
+            }
+            finally { client.Stop(); }
+        }
+
+        static void ShutdownDrainsConcurrentWrites()
+        {
+            var transport = new SlowTransport { FailFirst = false };
+            var client = Aligned(Options(5000), transport);
+            client.Event("first");
+            var closing = client.ShutdownAsync();
+            Wait(transport.Started.Task);
+            client.Conversion("one", "purchase");
+            var late = client.FlushAsync();
+            transport.Release.TrySetResult(true);
+            Wait(closing);
+            AssertX.True(late.Result && transport.Envelopes.Count == 2
+                && transport.Envelopes[1].Contains("retention.conversion"), "late conversion delivered before close");
+            client.Conversion("two", "purchase");
+            AssertX.True(!client.FlushAsync().GetAwaiter().GetResult(), "writes after close are not confirmed");
+            AssertX.Equal(1, transport.CloseCount, "transport closed once");
+
+            var closingTransport = new SlowTransport { FailFirst = false };
+            var closingClient = Aligned(Options(5000), closingTransport);
+            Task<bool> atClose = null;
+            closingTransport.OnClose = () =>
+            {
+                closingClient.Event("after-final-drain");
+                atClose = closingClient.FlushAsync();
+            };
+            closingTransport.Release.TrySetResult(true);
+            Wait(closingClient.ShutdownAsync());
+            AssertX.True(!atClose.Result, "the final result includes writes during transport close");
+        }
+
+        static void RetainedDuringSnapshot()
+        {
+            var options = Options(5000);
+            options.RetainedPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+            var transport = new SlowTransport { FailFirst = false };
+            var client = Aligned(options, transport);
+            try
+            {
+                client.RetainedCounter("offline.stored").Inc();
+                client.Event("first");
+                var flush = client.FlushAsync();
+                Wait(transport.Started.Task);
+                client.Event("second");
+                var frame = client.Core.CaptureFrameIfDirty();
+                transport.Release.TrySetResult(true);
+                Wait(flush);
+                AssertX.True(!flush.Result, "an open snapshot cannot confirm unsent retained data");
+                client.Core.CommitSnapshot(FrameBuilder.SplitToMaxBytes(frame, 65000, 100));
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "retained data recovers");
+                AssertX.Equal(1, transport.Envelopes.FindAll(json => json.Contains("offline.stored")).Count, "sent once");
+            }
+            finally
+            {
+                transport.Release.TrySetResult(true);
+                client.Stop();
+                File.Delete(options.RetainedPath);
+            }
+        }
+
+        static void QueuedFlushSeesSharedRejection(bool retained)
+        {
+            var options = Options(5000);
+            if (retained) options.RetainedPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+            var target = retained ? "offline.late" : "retention.conversion";
+            var transport = new SlowTransport { FailFirst = false, RejectContaining = target };
+            var client = retained ? Aligned(options, transport) : WardxClient.Create(options, transport);
+            try
+            {
+                if (retained) client.Event("before");
+                var first = client.FlushAsync();
+                Wait(transport.Started.Task);
+                if (retained) client.RetainedCounter(target).Inc();
+                else client.Conversion("buyer", "purchase");
+                var next = client.FlushAsync();
+                transport.Release.TrySetResult(true);
+                Wait(Task.WhenAll(first, next));
+                AssertX.True(!first.Result && !next.Result, "both callers see rejection of " + target);
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "clean flush succeeds");
+                AssertX.Equal(1, transport.Envelopes.FindAll(json => json.Contains(target)).Count, "no replay");
+            }
+            finally
+            {
+                transport.Release.TrySetResult(true);
+                client.Stop();
+                if (retained) File.Delete(options.RetainedPath);
+            }
+        }
+
+        static void SharedRetainedDeliveryDoesNotInheritEarlierLoss()
+        {
+            var options = Options(5000);
+            options.MaxBufferedEvents = 1;
+            options.RetainedPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+            var transport = new SlowTransport { FailFirst = false };
+            var client = Aligned(options, transport);
+            try
+            {
+                client.Event("first");
+                client.Event("overflow");
+                var first = client.FlushAsync();
+                Wait(transport.Started.Task);
+                client.RetainedCounter("offline.late").Inc();
+                var next = client.FlushAsync();
+                transport.Release.TrySetResult(true);
+                Wait(Task.WhenAll(first, next));
+                AssertX.True(!first.Result && next.Result, "overflow predates the shared retained flight");
+                AssertX.Equal(1, transport.Envelopes.FindAll(json => json.Contains("offline.late")).Count, "late metric delivered once");
+            }
+            finally
+            {
+                transport.Release.TrySetResult(true);
+                client.Stop();
+                File.Delete(options.RetainedPath);
+            }
+        }
+
+        static void StoppedClientCannotOverwriteRetainedFile(int stallAt)
+        {
+            var options = Options(5000);
+            options.RetainedPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+            var transport = new SlowTransport { FailFirst = false, StallAt = stallAt };
+            var old = Aligned(options, transport);
+            try
+            {
+                old.RetainedCounter("offline.old").Inc();
+                var sending = old.FlushAsync();
+                Wait(transport.Started.Task);
+                AssertX.Equal(stallAt == 2, transport.Envelopes[stallAt - 1].Contains("offline.old"), "expected request in flight");
+                old.Stop();
+                var next = Aligned(options, new RecordingTransport());
+                next.RetainedCounter("offline.new").Inc();
+                next.Stop();
+                transport.Release.TrySetResult(true);
+                Wait(sending);
+                var recorded = new RecordingTransport();
+                var restored = Aligned(options, recorded);
+                try
+                {
+                    AssertX.True(restored.FlushAsync().GetAwaiter().GetResult(), "restart delivers retained values");
+                    AssertX.Equal(1, recorded.Jsons.FindAll(json => json.Contains("offline.new")).Count, "new values survive late completion");
+                }
+                finally { restored.Stop(); }
+            }
+            finally
+            {
+                transport.Release.TrySetResult(true);
+                old.Stop();
+                File.Delete(options.RetainedPath);
+            }
+        }
+
+        static void GrowingAttributesPreserveLaterFrames()
+        {
+            var options = Options(5000);
+            options.MaxFrameBytes = 1024;
+            options.MaxEnvelopeBytes = 1100;
+            var transport = new RecordingTransport();
+            var client = Aligned(options, transport);
+            try
+            {
+                client.Event("large", Dims.Of("text", new string('x', 500)));
+                Wait(client.EnqueueSnapshot());
+                client.SetAttributes(Dims.Of("text", new string('x', 300)));
+                client.Conversion("buyer", "purchase");
+                AssertX.True(!client.FlushAsync().GetAwaiter().GetResult(), "oversized frame fails flush");
+                AssertX.True(transport.Jsons.TrueForAll(json => Encoding.UTF8.GetByteCount(json) <= 1100 && !json.Contains("large")), "only frames within budget sent");
+                AssertX.Equal(1, transport.Jsons.FindAll(json => json.Contains("retention.conversion")).Count, "later conversion delivered");
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "clean flush succeeds");
+            }
+            finally { client.Stop(); }
+        }
+
+        sealed class ThrowingSyncTracer : TracerBase
+        {
+            public readonly TaskCompletionSource<bool> Called = new TaskCompletionSource<bool>();
+            public override void Sync(SyncRecord record)
+            {
+                if (record.Ok && record.Frames > 0 && Called.TrySetResult(true))
+                    throw new InvalidOperationException("trace failed");
+            }
+        }
+
+        static void ThrowingSyncTracerCannotReplayRetained()
+        {
+            var options = Options(5000);
+            options.RetainedPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+            var tracer = new ThrowingSyncTracer();
+            options.Tracer = tracer;
+            var transport = new RecordingTransport();
+            var client = Aligned(options, transport);
+            try
+            {
+                client.RetainedCounter("offline.traced").Inc();
+                var delivered = client.FlushAsync().GetAwaiter().GetResult();
+                Wait(tracer.Called.Task);
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "following flush succeeds");
+                AssertX.Equal(1, transport.Jsons.FindAll(json => json.Contains("offline.traced")).Count, "accepted counter delivered once");
+                AssertX.True(delivered, "tracing cannot invalidate an acknowledgement");
+            }
+            finally
+            {
+                client.Stop();
+                File.Delete(options.RetainedPath);
+            }
+        }
+
+        sealed class WaitingTracer : TracerBase
+        {
+            public bool OnFrame;
+            public WardxClient Client;
+            public readonly TaskCompletionSource<bool> Completed = new TaskCompletionSource<bool>();
+            int _started;
+
+            void FlushOnce()
+            {
+                if (Interlocked.Exchange(ref _started, 1) != 0) return;
+                Client.Event("nested");
+                var flush = Client.FlushAsync();
+                Completed.TrySetResult(flush.Wait(2000) && flush.Result);
+            }
+
+            public override void Frame(FrameRecord record) { if (OnFrame) FlushOnce(); }
+            public override void Sync(SyncRecord record) { if (!OnFrame) FlushOnce(); }
+        }
+
+        static void TraceCanWaitForFlush(bool onFrame)
+        {
+            var options = Options(5000);
+            var tracer = new WaitingTracer { OnFrame = onFrame };
+            options.Tracer = tracer;
+            var transport = new RecordingTransport();
+            var client = tracer.Client = Aligned(options, transport);
+            try
+            {
+                client.Event("outer");
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "outer flush succeeds");
+                Wait(tracer.Completed.Task);
+                AssertX.True(tracer.Completed.Task.Result, "tracer can synchronously wait for a flush");
+                AssertX.Equal(1, transport.Jsons.FindAll(json => json.Contains("nested")).Count, "nested event delivered once");
+            }
+            finally { client.Stop(); }
+        }
+
+        static void QueuedFlushOwnsLaterLosses()
+        {
+            var options = Options(5000);
+            options.MaxBufferedEvents = 1;
+            var transport = new SlowTransport();
+            var client = Aligned(options, transport);
+            try
+            {
+                client.Event("first");
+                var first = client.FlushAsync();
+                Wait(transport.Started.Task);
+                client.Event("next");
+                client.Event("overflow");
+                Wait(client.EnqueueSnapshot());
+                var next = client.FlushAsync();
+                transport.Release.TrySetResult(true);
+                Wait(Task.WhenAll(first, next));
+                AssertX.True(!next.Result, "the previous flush cannot consume a later snapshot loss");
+                AssertX.True(client.FlushAsync().GetAwaiter().GetResult(), "clean flush succeeds");
+            }
+            finally
+            {
+                transport.Release.TrySetResult(true);
+                client.Stop();
+            }
+        }
+
+        static void FlushReportsLosses()
+        {
+            var options = Options(5000);
+            options.MaxBufferedLogs = 1;
+            options.MaxBufferedEvents = 1;
+            options.MaxFrameBytes = 1024;
+            var transport = new RecordingTransport();
+            var client = Aligned(options, transport);
+            try
+            {
+                bool Flush()
+                {
+                    var task = client.FlushAsync();
+                    Wait(task);
+                    return task.Result;
+                }
+                client.Log.Info("first");
+                client.Log.Error("replacement");
+                AssertX.True(!Flush(), "log eviction fails flush");
+                AssertX.True(Flush(), "clean flush recovers");
+                client.Event("first");
+                client.Event("overflow");
+                AssertX.True(!Flush(), "event overflow fails flush");
+                client.Event("large", Dims.Of("text", new string('x', 2000)));
+                AssertX.True(!Flush(), "oversized row fails flush");
+                transport.FailAt = transport.Jsons.Count + 1;
+                client.Event("lost");
+                Wait(client.EnqueueSnapshot());
+                Wait(client.EnqueueSync(default));
+                AssertX.True(!Flush(), "background loss reaches next flush");
+                AssertX.True(Flush(), "background loss reported once");
+            }
+            finally { client.Stop(); }
+        }
+
+        static void TightEnvelopes()
+        {
+            var transport = new RecordingTransport();
+            var options = Options(5000);
+            options.MaxFrameBytes = 1024;
+            options.MaxEnvelopeBytes = 1100;
+            options.MaxBufferedLogs = 1;
+            var client = Aligned(options, transport);
+            try
+            {
+                client.Log.Info("first");
+                client.Log.Error("replacement");
+                client.Event("oversized", Dims.Of("text", new string('x', 800)));
+                client.Event("purchase");
+                Wait(client.FlushAsync());
+                var sent = string.Join("", transport.Jsons);
+                AssertX.True(sent.Contains("purchase") && !sent.Contains("oversized"), "only fitting events delivered");
+                AssertX.True(sent.Contains("wardx.internal.frame_rows_dropped") && sent.Contains("wardx.internal.logs_dropped"), "losses counted");
+                foreach (var json in transport.Jsons) AssertX.True(Encoding.UTF8.GetByteCount(json) <= 1100, "request fits");
+                var count = transport.Jsons.Count;
+                client.SetAttributes(Dims.Of("text", new string('x', 1000)));
+                Wait(client.FlushAsync());
+                AssertX.Equal(count, transport.Jsons.Count, "oversized metadata never sent");
+            }
+            finally { client.Stop(); }
         }
 
         static void Wait(Task task)

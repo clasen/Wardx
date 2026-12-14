@@ -41,11 +41,11 @@ to both .NET and Unity.
 https://github.com/clasen/Wardx.git?path=clients/csharp/Runtime
 ```
 
-Release `#v0.13.0` saves the last Remote Config snapshot to a file and applies it on the next start, so a start without network keeps the previous values; set `ConfigPath` on .NET. `#v0.11.0` adds `RetainedCounter` and `RetainedDistinct`, which persist values until a sync delivers them; it works with server 0.13.0 or newer. `#v0.10.0` aligns timestamps to the server clock, cuts the Unity frame window at application pause, and adds `RetentionActivity(userId, channel)` and `Conversion(userId, goal)`; it needs server 0.13.0 or newer. `#v0.9.5` sends `client.os`, the detected operating system family, and needs server 0.11.0 or newer. `#v0.9.4` keeps each sync request within `MaxEnvelopeItems` rows and `MaxEnvelopeBytes`, sending pending frames across several requests when needed. `#v0.9.3` built snapshots and split frames on the thread pool on threaded runtimes, and moved sync accounting into `WardxCore` (`RecordSyncBytes`, `RecordSyncResult`, `RecordSyncError`, `RecordProcessRss`, `RecordConfigVersion`); wire format and metrics are unchanged. `#v0.9.2` added linear frame splitting, background envelope encoding on threaded runtimes, and coalesced pending flushes. In
+Release `#v0.14.0` returns a delivery result from `FlushAsync()` and fixes concurrent flushes and retained metric persistence. `#v0.13.0` saves the last Remote Config snapshot to a file and applies it on the next start, so a start without network keeps the previous values; set `ConfigPath` on .NET. `#v0.11.0` adds `RetainedCounter` and `RetainedDistinct`, which persist values until a sync delivers them; it works with server 0.13.0 or newer. `#v0.10.0` aligns timestamps to the server clock, cuts the Unity frame window at application pause, and adds `RetentionActivity(userId, channel)` and `Conversion(userId, goal)`; it needs server 0.13.0 or newer. `#v0.9.5` sends `client.os`, the detected operating system family, and needs server 0.11.0 or newer. `#v0.9.4` keeps each sync request within `MaxEnvelopeItems` rows and `MaxEnvelopeBytes`, sending pending frames across several requests when needed. `#v0.9.3` built snapshots and split frames on the thread pool on threaded runtimes, and moved sync accounting into `WardxCore` (`RecordSyncBytes`, `RecordSyncResult`, `RecordSyncError`, `RecordProcessRss`, `RecordConfigVersion`); wire format and metrics are unchanged. `#v0.9.2` added linear frame splitting, background envelope encoding on threaded runtimes, and coalesced pending flushes. In
 `Packages/manifest.json`:
 
 ```json
-"com.wardx.sdk": "https://github.com/clasen/Wardx.git?path=clients/csharp/Runtime#v0.13.0"
+"com.wardx.sdk": "https://github.com/clasen/Wardx.git?path=clients/csharp/Runtime#v0.14.0"
 ```
 
 **Unity (this checkout).** Package Manager → Add package from disk → `clients/csharp/Runtime/package.json`.
@@ -536,7 +536,7 @@ still apply.
 
 ## Lifecycle
 
-`FlushAsync` sends pending frames and leaves timers running. `ShutdownAsync` stops timers, sends pending frames, and closes the transport. In Unity, `OnApplicationQuit` stops timers without blocking the main thread on HTTP.
+`FlushAsync()` returns a `Task<bool>` and leaves timers running. The result is `false` if the sync fails, the server does not acknowledge delivery, or the client reports dropped data since the previous flush. Concurrent callers sharing a pending flush receive the same result. A disabled client returns `true`. `ShutdownAsync` stops timers, sends pending frames, and closes the transport. In Unity, `OnApplicationQuit` stops timers without blocking the main thread on HTTP.
 
 ```csharp
 await wardx.FlushAsync();
@@ -557,8 +557,11 @@ It writes measurement, event, log, frame, and sync diagnostics to stderr. Pass
 a `TextWriter` to select another output, or derive from `TracerBase` and
 override the hooks you need. Unity can route a custom tracer to its own console.
 
-Tracer callbacks run on the instrumentation path. Use them during development;
-they are local diagnostics and do not go over the wire.
+Measurement, event, and log callbacks run on the instrumentation path.
+`Frame` and `Sync` callbacks run in order on a separate queue and may finish
+after `FlushAsync()` returns. Exceptions in these two callbacks do not affect
+delivery. On Unity WebGL, avoid blocking the main thread on asynchronous work.
+Use tracers during development. These diagnostics stay local.
 
 ## API reference
 
@@ -577,7 +580,7 @@ they are local diagnostics and do not go over the wire.
 | `Experiment.Goal(name, subjectId, value)` | Records a conversion or quantitative outcome for an exposed subject. |
 | `RetentionActivity(userId, channel)` | Records activity with an explicit stable identity and an optional first-touch acquisition channel. |
 | `Conversion(userId, goal)` | Records that the user reached a goal such as `purchase`, for cohort conversion. |
-| `FlushAsync()` | Sends pending frames and keeps scheduling. |
+| `FlushAsync()` | Sends pending frames and returns whether delivery succeeded without reported losses. |
 | `ShutdownAsync()` | Stops scheduling, sends pending frames, and closes transport. |
 | `Stop()` | Stops without a final flush. |
 

@@ -21,10 +21,11 @@ export class ConfigStore {
         throw new Error(`experiment ${experiment.id} requires a non-empty goalMetric`);
       }
     }
+    const experimentsByKey = indexExperimentsByKey(experiments);
     this.version = snapshot.version;
     this.values = snapshot.values && typeof snapshot.values === 'object' ? snapshot.values : Object.create(null);
     this.experiments = experiments;
-    this.experimentsByKey = indexExperimentsByKey(this.experiments);
+    this.experimentsByKey = experimentsByKey;
   }
 
   has(key) {

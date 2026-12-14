@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
 
 namespace Wardx
 {
@@ -9,26 +8,10 @@ namespace Wardx
         public static string DimKey(IReadOnlyDictionary<string, object> dims)
         {
             if (dims == null || dims.Count == 0) return "";
-            if (dims.Count == 1)
-            {
-                foreach (var pair in dims)
-                {
-                    return pair.Key + "=" + Convert.ToString(pair.Value, System.Globalization.CultureInfo.InvariantCulture);
-                }
-            }
-            var keys = new string[dims.Count];
-            var i = 0;
-            foreach (var key in dims.Keys) keys[i++] = key;
-            Array.Sort(keys, StringComparer.Ordinal);
-            var sb = new StringBuilder();
-            for (i = 0; i < keys.Length; i++)
-            {
-                if (i > 0) sb.Append('\n');
-                sb.Append(keys[i]);
-                sb.Append('=');
-                sb.Append(Convert.ToString(dims[keys[i]], System.Globalization.CultureInfo.InvariantCulture));
-            }
-            return sb.ToString();
+            if (dims.Count == 1) return Json.Stringify(dims);
+            var sorted = new SortedDictionary<string, object>(StringComparer.Ordinal);
+            foreach (var pair in dims) sorted.Add(pair.Key, pair.Value);
+            return Json.Stringify(sorted);
         }
 
         public static DimensionCheck Validate(IReadOnlyDictionary<string, object> dims, int maxDimensionKeys, int maxDimensionValueLength)

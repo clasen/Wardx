@@ -1,15 +1,8 @@
 export function dimKey(dims) {
   if (dims == null) return '';
   const keys = Object.keys(dims);
-  const n = keys.length;
-  if (n === 0) return '';
-  if (n === 1) return keys[0] + '=' + String(dims[keys[0]]);
-  keys.sort();
-  let out = keys[0] + '=' + String(dims[keys[0]]);
-  for (let i = 1; i < n; i++) {
-    out += '\n' + keys[i] + '=' + String(dims[keys[i]]);
-  }
-  return out;
+  if (keys.length === 0) return '';
+  return JSON.stringify(keys.sort().map((key) => [key, dims[key]]));
 }
 
 export function validateDimensions(dims, maxDimensionKeys, maxDimensionValueLength) {
@@ -25,8 +18,8 @@ export function validateDimensions(dims, maxDimensionKeys, maxDimensionValueLeng
   for (let i = 0; i < keys.length; i++) {
     const value = dims[keys[i]];
     const type = typeof value;
-    if (type !== 'string' && type !== 'number' && type !== 'boolean') {
-      throw new Error(`dimension ${keys[i]} must be string, number, or boolean`);
+    if (type !== 'string' && !Number.isFinite(value) && type !== 'boolean') {
+      throw new Error(`dimension ${keys[i]} must be string, finite number, or boolean`);
     }
     if (String(value).length > maxDimensionValueLength) {
       return { ok: false, reason: 'maxDimensionValueLength' };

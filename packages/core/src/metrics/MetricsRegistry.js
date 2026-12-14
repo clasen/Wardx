@@ -3,6 +3,7 @@ import { Gauge, NOOP_GAUGE } from './Gauge.js';
 import { Histogram, NOOP_HISTOGRAM } from './Histogram.js';
 import { HyperLogLog, NOOP_DISTINCT } from './HyperLogLog.js';
 import { startTimer } from './Timer.js';
+import { subjectHash64 } from '../config/hash.js';
 import { assertMetricName, dimKey, validateDimensions } from './dimensions.js';
 
 function boundsEqual(a, b) {
@@ -58,8 +59,7 @@ export class MetricsRegistry {
     this.rejected = new Set();
   }
 
-  _series(kindMap, Ctor, name, dims, extra) {
-    assertMetricName(name);
+  _reject(kindMap, name, key) {
     const kindPrefix = kindMap === this.histogramsByName
       ? 'h'
       : kindMap === this.gaugesByName
@@ -67,15 +67,20 @@ export class MetricsRegistry {
         : kindMap === this.distinctsByName
           ? 'd'
           : 'c';
-    const checked = validateDimensions(dims, this.maxDimensionKeys, this.maxDimensionValueLength);
-    const key = dimKey(checked.ok ? checked.dims : dims);
-    const rejectKey = kindPrefix + '\0' + name + '\0' + key;
+    // Keep only recent fingerprints, including for oversized dimension values.
+    const rejectKey = subjectHash64(kindPrefix, name + '\0' + key);
     if (this.rejected.has(rejectKey)) return null;
-    if (!checked.ok) {
-      this.rejected.add(rejectKey);
-      this.onCardinalityDropped();
-      return null;
-    }
+    if (this.rejected.size >= this.maxSeriesPerMetric) this.rejected.delete(this.rejected.values().next().value);
+    this.rejected.add(rejectKey);
+    this.onCardinalityDropped();
+    return null;
+  }
+
+  _series(kindMap, Ctor, name, dims, extra) {
+    assertMetricName(name);
+    const checked = validateDimensions(dims, this.maxDimensionKeys, this.maxDimensionValueLength);
+    const key = dimKey(dims);
+    if (!checked.ok) return this._reject(kindMap, name, key);
     let byKey = kindMap.get(name);
     if (!byKey) {
       byKey = new Map();
@@ -83,11 +88,7 @@ export class MetricsRegistry {
     }
     let series = byKey.get(key);
     if (series) return series;
-    if (byKey.size >= this.maxSeriesPerMetric) {
-      this.rejected.add(rejectKey);
-      this.onCardinalityDropped();
-      return null;
-    }
+    if (byKey.size >= this.maxSeriesPerMetric) return this._reject(kindMap, name, key);
     series = extra ? extra(checked.dims) : new Ctor(name, checked.dims);
     byKey.set(key, series);
     return series;

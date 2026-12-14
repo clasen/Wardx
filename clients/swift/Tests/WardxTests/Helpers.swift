@@ -89,7 +89,7 @@ final class MemoryTransport: SyncTransport, @unchecked Sendable {
     }
 }
 
-/// Blocks the first post until released, to observe queue coalescing.
+/// Blocks a selected post until released, to observe queue coalescing and late responses.
 final class StallingTransport: SyncTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var envelopes: [String] = []
@@ -100,6 +100,16 @@ final class StallingTransport: SyncTransport, @unchecked Sendable {
     private var released = false
     private var started: CheckedContinuation<Void, Never>?
     private var hasStarted = false
+    private let failFirst: Bool
+
+    private let rejectContaining: String?
+    private let stallAt: Int
+
+    init(failFirst: Bool = true, rejectContaining: String? = nil, stallAt: Int = 1) {
+        self.failFirst = failFirst
+        self.stallAt = stallAt
+        self.rejectContaining = rejectContaining
+    }
 
     var jsons: [String] { lock.withLock { envelopes } }
     var maxActive: Int { lock.withLock { maxActiveCount } }
@@ -116,7 +126,7 @@ final class StallingTransport: SyncTransport, @unchecked Sendable {
         }
     }
 
-    func releaseFirst() {
+    func releasePost() {
         let pending = lock.withLock {
             released = true
             defer { release = nil }
@@ -127,17 +137,17 @@ final class StallingTransport: SyncTransport, @unchecked Sendable {
 
     func post(_ gzippedBody: Data) async throws -> SyncResult {
         let json = String(decoding: try Gzip.decompress(gzippedBody), as: UTF8.self)
-        let (first, notify) = lock.withLock {
+        let (index, notify) = lock.withLock {
             envelopes.append(json)
             active += 1
             maxActiveCount = max(maxActiveCount, active)
-            let first = envelopes.count == 1
-            if first { hasStarted = true }
-            defer { if first { started = nil } }
-            return (first, first ? started : nil)
+            let stall = envelopes.count == stallAt
+            if stall { hasStarted = true }
+            defer { if stall { started = nil } }
+            return (envelopes.count, stall ? started : nil)
         }
         notify?.resume()
-        if first {
+        if index == stallAt {
             await withCheckedContinuation { continuation in
                 let go = lock.withLock {
                     if released { return true }
@@ -148,7 +158,10 @@ final class StallingTransport: SyncTransport, @unchecked Sendable {
             }
         }
         lock.withLock { active -= 1 }
-        return first ? SyncResult(ok: false, status: 503, text: nil) : MemoryTransport.ok()
+        if let rejectContaining, json.contains(rejectContaining) {
+            return SyncResult(ok: false, status: 413, text: nil)
+        }
+        return index == 1 && failFirst ? SyncResult(ok: false, status: 503, text: nil) : MemoryTransport.ok()
     }
 
     func close() {

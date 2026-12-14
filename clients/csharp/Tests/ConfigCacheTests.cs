@@ -12,6 +12,7 @@ namespace Wardx.Tests
         {
             SnapshotSurvivesOfflineRestart();
             UnreadableCacheUsesFallback();
+            InvalidCacheAllowsRecovery();
         }
 
         static void SnapshotSurvivesOfflineRestart()
@@ -58,6 +59,31 @@ namespace Wardx.Tests
                     AssertX.Equal(false, client.Config.Get("feature.enabled", false), "unreadable cache is ignored");
                 }
                 finally { client.Stop(); }
+            }
+            finally { Delete(path); }
+        }
+
+        static void InvalidCacheAllowsRecovery()
+        {
+            var path = TempPath();
+            try
+            {
+                foreach (var metadata in new[] {
+                    "\"ok\":true,\"configVersion\":13,\"configContext\":\"bad\"",
+                    "\"ok\":true,\"configVersion\":-1,\"configContext\":\"" + Token + "\"",
+                    "\"ok\":false,\"configVersion\":13,\"configContext\":\"" + Token + "\""
+                })
+                {
+                    File.WriteAllText(path, "{" + metadata + ",\"config\":{\"values\":{\"stale\":true},\"experiments\":[]}}");
+                    var client = WardxClient.Create(Options(path), new MemoryTransport());
+                    try
+                    {
+                        AssertX.Equal(false, client.Config.Get("stale", false));
+                        Wait(client.FlushAsync());
+                        AssertX.Equal(1000, client.Config.Get("message.delayMs", 0));
+                    }
+                    finally { client.Stop(); }
+                }
             }
             finally { Delete(path); }
         }

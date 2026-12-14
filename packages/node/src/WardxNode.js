@@ -21,6 +21,13 @@ const pkg = JSON.parse(
 const OS_FAMILIES = { darwin: 'macos', win32: 'windows' };
 const OS = OS_FAMILIES[process.platform] ?? process.platform;
 
+function validConfigSnapshot({ configVersion, configContext, config }) {
+  return Number.isInteger(configVersion) && configVersion >= 0 &&
+    typeof configContext === 'string' && /^[0-9a-f]{16}$/.test(configContext) &&
+    config?.values !== null && typeof config?.values === 'object' && !Array.isArray(config.values) &&
+    Array.isArray(config.experiments);
+}
+
 function copyAttributes(attributes) {
   if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) {
     throw new Error('attributes must be an object');
@@ -56,7 +63,6 @@ export class WardxNode {
     this._queuedSync = null;
     this._snapshotChain = Promise.resolve();
     this._queuedSnapshot = null;
-    this._flushLosses = 0;
     this._shutdownDelivered = false;
     this._instanceId = ulid();
     this._sessionId = ulid();
@@ -70,7 +76,7 @@ export class WardxNode {
 
   _restoreConfig() {
     const cached = loadConfigCache(this.settings.configPath);
-    if (cached === null || typeof cached !== 'object' || !cached.config) return;
+    if (cached?.ok !== true || !validConfigSnapshot(cached)) return;
     try {
       this._core.applyConfig(cached.configVersion, cached.config);
       this._core.configContext = cached.configContext;
@@ -126,16 +132,11 @@ export class WardxNode {
   // flushing can retry; repeating a conversion is idempotent.
   async flush() {
     if (this._disabled) return { ok: true };
-    const losses = this._flushLosses;
-    this._flushLosses = this._core._deliveryLosses;
-    let delivered;
     if (this._shutdownPromise !== null) {
       await this._shutdownPromise;
-      delivered = this._shutdownDelivered;
-    } else {
-      delivered = await this._enqueueSync({ flush: true });
+      return { ok: this._shutdownDelivered && !this._core._hasUnsentData() };
     }
-    return { ok: delivered && this._core._deliveryLosses === losses };
+    return { ok: await this._enqueueSync({ flush: true }) };
   }
 
   shutdown() {
@@ -149,6 +150,11 @@ export class WardxNode {
     clearInterval(this._aggregateTimer);
     if (this._syncTimer) clearTimeout(this._syncTimer);
     this._shutdownDelivered = await this._enqueueSync({ flush: true });
+    // Bound the drain even if producers keep writing while closing.
+    if (this._core._hasUnsentData()) {
+      const drained = await this._enqueueSync({ flush: true });
+      this._shutdownDelivered &&= drained;
+    }
     this._transport.close();
   }
 
@@ -169,9 +175,12 @@ export class WardxNode {
       if (this._queuedSnapshot === queued) this._queuedSnapshot = null;
       try {
         this._core.recordProcessRss(readProcessRssBytes());
-        if (this._core._clockAligned) await this._core._snapshotIfDirtyAsync();
+        if (this._core._clockAligned) {
+          const envelope = this._core.syncEnvelope(this._metadata(), []);
+          await this._core._snapshotIfDirtyAsync(Buffer.byteLength(JSON.stringify(envelope)));
+        }
       } catch {
-        this._core.recordSyncError();
+        this._core._recordSnapshotError();
       }
     };
     this._snapshotChain = this._snapshotChain.then(run, run);
@@ -195,12 +204,17 @@ export class WardxNode {
   // Resolves whether everything this sync took reached the server.
   async _syncOnce(flags) {
     if (this._stopped && !flags.flush) return true;
+    let delivered;
     try {
-      return await this._syncOnceInner(flags);
+      delivered = await this._syncOnceInner(flags);
     } catch {
       this._core.recordSyncError();
-      return false;
+      delivered = false;
     }
+    if (!flags.flush) return delivered;
+    const earlierLoss = this._queuedSync?.lossBeforeSharedBatch;
+    const lost = this._core._takeDeliveryLoss(earlierLoss !== undefined);
+    return delivered && !earlierLoss && !lost;
   }
 
   async _syncOnceInner(flags) {
@@ -212,13 +226,8 @@ export class WardxNode {
     return this._sendPending(flags, false);
   }
 
-  async _sendPending(flags, sendEmpty) {
-    if (flags.flush || flags.bootstrap) await this._enqueueSnapshot();
-    else await this._snapshotChain;
-    const batch = this._core._takePendingBatch();
-    if (!sendEmpty && batch.frames.length === 0) return true;
-    const phase = flags.bootstrap ? 'bootstrap' : flags.flush ? 'flush' : 'tick';
-    const metadata = {
+  _metadata() {
+    return {
       project: this.settings.project,
       sdk: {
         name: SDK_NAME,
@@ -235,15 +244,48 @@ export class WardxNode {
         attributes: this._attributes
       }
     };
+  }
+
+  async _sendPending(flags, sendEmpty) {
+    if (flags.flush || flags.bootstrap) await this._enqueueSnapshot();
+    else await this._snapshotChain;
+    // A second pass after clock alignment can take data covered by a queued flush.
+    if (flags.flush && this._queuedSync?.flush) {
+      this._queuedSync.lossBeforeSharedBatch ??= this._core._takeDeliveryLoss();
+    }
+    const batch = this._core._takePendingBatch();
+    if (!sendEmpty && batch.frames.length === 0) return true;
+    const phase = flags.bootstrap ? 'bootstrap' : flags.flush ? 'flush' : 'tick';
+    const metadata = this._metadata();
     let start = 0;
+    let delivered = true;
     do {
       const envelope = this._core.syncEnvelope(metadata, []);
-      const end = this._core._envelopeEnd(batch, start, Buffer.byteLength(JSON.stringify(envelope)));
+      const baseBytes = Buffer.byteLength(JSON.stringify(envelope));
+      const end = this._core._envelopeEnd(batch, start, baseBytes);
       const unsentFrames = batch.frames.length - start;
-      if (!(await this._postEnvelope(phase, envelope, batch.jsons.slice(start, end), unsentFrames))) return false;
+      if (baseBytes > this.settings.maxEnvelopeBytes) {
+        this._core._loseFrames(batch.frames, start);
+        this._core.recordSyncResult({ ok: false, frames: unsentFrames, ms: 0 });
+        return false;
+      }
+      // Attributes or config metadata may have grown since the snapshot was sealed.
+      if (end === start && unsentFrames > 0) {
+        this._core._loseFrames(batch.frames, start, start + 1);
+        this._core.recordSyncResult({ ok: false, frames: 1, ms: 0 });
+        delivered = false;
+        start++;
+        continue;
+      }
+      const jsons = batch.jsons.slice(start, end).map((json, i) =>
+        this._core._currentFrameJson(batch.frames[start + i], json));
+      if (!(await this._postEnvelope(phase, envelope, jsons, unsentFrames))) {
+        this._core._loseFrames(batch.frames, start);
+        return false;
+      }
       start = end;
     } while (start < batch.frames.length);
-    return true;
+    return delivered;
   }
 
   async _postEnvelope(phase, envelope, jsons, unsentFrames) {
@@ -262,17 +304,16 @@ export class WardxNode {
       const result = await this._transport.post(compressed);
       const receivedAt = Date.now();
       const ms = performance.now() - started;
-      if (!result.ok) {
+      if (!result.ok || result.json?.ok !== true ||
+          (result.json.config !== undefined && !validConfigSnapshot(result.json))) {
         this._core.recordSyncResult({ ok: false, frames: unsentFrames, ms });
         this._traceSync({ ...trace(), ms, ok: false, status: result.status });
         return false;
       }
-      if (result.json?.ok === true) {
-        if (!Number.isFinite(result.json.serverTime)) throw new Error('sync response is missing serverTime');
-        this._core._alignClock(result.json.serverTime, sentAt, receivedAt);
-      }
+      if (!Number.isFinite(result.json.serverTime)) throw new Error('sync response is missing serverTime');
+      this._core._alignClock(result.json.serverTime, sentAt, receivedAt);
       this._core.applySyncResponse(result.json);
-      if (result.json?.config && this.settings.configPath !== undefined) {
+      if (result.json.config && this.settings.configPath !== undefined) {
         saveConfigCache(this.settings.configPath, result.json);
       }
       this._core.recordSyncResult({ ok: true, frames: jsons.length, ms });
@@ -296,7 +337,14 @@ export class WardxNode {
   _traceSync(record) {
     const tracer = this.settings.tracer;
     if (tracer == null) return;
-    const fn = tracer.sync;
-    if (typeof fn === 'function') fn.call(tracer, record);
+    try {
+      const fn = tracer.sync;
+      if (typeof fn === 'function') {
+        const result = fn.call(tracer, record);
+        if (result instanceof Promise) result.catch(() => {});
+      }
+    } catch {
+      // Diagnostics cannot change the acknowledgement or cancel later envelopes.
+    }
   }
 }

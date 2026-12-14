@@ -7,6 +7,19 @@ namespace Wardx.Tests
         public static void Run()
         {
             var experiment = Fixtures.MessageDelay();
+            var pending = new WardxCore(Fixtures.TestSettings());
+            var values = new Dictionary<string, object> { ["message.delayMs"] = 1000 };
+            pending.ApplyConfig(1, values, new List<ExperimentDefinition> { experiment });
+            pending.ConfigGet("message.delayMs", 0, "subject");
+            pending.ExperimentGoal("message.sent", "subject");
+            pending.Event("purchase");
+            pending.ApplyConfig(2, values, new List<ExperimentDefinition> { Fixtures.MessageDelay() });
+            AssertX.Equal(0.0, pending.Internal.EventsDropped, "unchanged definition keeps evidence");
+            pending.ApplyConfig(3, values, new List<ExperimentDefinition>());
+            AssertX.Equal(2.0, pending.Internal.EventsDropped, "obsolete evidence is counted");
+            var kept = pending.SnapshotFrame().Frames[0].Events;
+            AssertX.Equal(1, kept.Count, "only the unrelated event remains");
+            AssertX.Equal("purchase", kept[0].Name);
             var a = Experiments.AssignVariant(experiment, "user-1");
             var b = Experiments.AssignVariant(experiment, "user-1");
             AssertX.Equal(a.Key, b.Key, "deterministic variant");

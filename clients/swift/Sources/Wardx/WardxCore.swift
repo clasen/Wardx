@@ -8,12 +8,20 @@ final class WardxCore {
     private let tracer: (any WardxTracer)?
     private var wrappers: [ObjectIdentifier: Any] = [:]
     private var metrics: MetricsRegistry!
+    private lazy var rejected = RejectedMetric { [weak self] in
+        if self?.internalMetrics.cardinalityDropped == 0 { self?.internalMetrics.cardinalityDropped = 1 }
+    }
     private var events: EventBuffer
     private var logs: LogBuffer
     private(set) var experiments: ExperimentResolver!
     private var retained: RetainedMetrics?
     private var seq = 0
-    private var snapshotOpen = false
+    private var snapshotExperiments: [String: String]?
+    private var snapshotEvents: [EventSample] = []
+    private var sealedDrops = 0
+    // A snapshot can finish while an older batch is still being sent.
+    private var pendingLoss = false
+    private var deliveryLost = false
     private var pendingFrames: [Frame] = []
     private var windowStart: Int64
     private var suspendedAt: Int64?
@@ -41,7 +49,9 @@ final class WardxCore {
         experiments = ExperimentResolver(
             privacySalt: settings.privacySalt,
             stateMaxSubjects: settings.experimentStateMaxSubjects
-        ) { [unowned self] payload in try? pushEvent("experiment.exposure", payload, traced: payload) }
+        ) { [unowned self] payload, assignment in
+            (try? pushEvent("experiment.exposure", payload, traced: payload, assignment: assignment)) == true
+        }
         if let path = settings.retainedPath {
             retained = RetainedMetrics(settings: settings, path: path) { [unowned self] in
                 internalMetrics.cardinalityDropped += 1
@@ -51,30 +61,30 @@ final class WardxCore {
 
     func counter(_ name: String, _ dims: Dims?) throws -> any Counter {
         let series = try metrics.counter(name, dims)
-        return wrap(series, NoopCounter()) { TracedCounter($0, $1, name, dims, noop: $2) }
+        return wrap(series, rejected as any Counter) { TracedCounter($0, $1, name, dims, noop: $2) }
     }
 
     func gauge(_ name: String, _ dims: Dims?) throws -> any Gauge {
         let series = try metrics.gauge(name, dims)
-        return wrap(series, NoopGauge()) { TracedGauge($0, $1, name, dims, noop: $2) }
+        return wrap(series, rejected as any Gauge) { TracedGauge($0, $1, name, dims, noop: $2) }
     }
 
     func histogram(_ name: String, _ dims: Dims?, _ buckets: [Double]?) throws -> any Histogram {
         let series = try metrics.histogram(name, dims, buckets)
-        return wrap(series, NoopHistogram()) { TracedHistogram($0, $1, name, dims, noop: $2) }
+        return wrap(series, rejected as any Histogram) { TracedHistogram($0, $1, name, dims, noop: $2) }
     }
 
     func distinct(_ name: String, _ dims: Dims?) throws -> any Distinct {
         let series = try metrics.distinct(name, dims)
-        return wrap(series, NoopDistinct()) { TracedDistinct($0, $1, name, dims, noop: $2) }
+        return wrap(series, rejected as any Distinct) { TracedDistinct($0, $1, name, dims, noop: $2) }
     }
 
     func retainedCounter(_ name: String, _ dims: Dims?) throws -> any Counter {
-        try retainedMetrics().counter(name, dims) ?? NoopCounter()
+        try retainedMetrics().counter(name, dims) ?? rejected
     }
 
     func retainedDistinct(_ name: String, _ dims: Dims?) throws -> any Distinct {
-        try retainedMetrics().distinct(name, dims) ?? NoopDistinct()
+        try retainedMetrics().distinct(name, dims) ?? rejected
     }
 
     private func retainedMetrics() throws -> RetainedMetrics {
@@ -86,13 +96,16 @@ final class WardxCore {
         try pushEvent(name, jsonObject(attrs), traced: attrs)
     }
 
-    private func pushEvent(_ name: String, _ attrs: [String: JSONValue]?, traced: Dims?) throws {
-        let dropped = try !events.push(name, attrs)
+    @discardableResult
+    private func pushEvent(_ name: String, _ attrs: [String: JSONValue]?, traced: Dims?, assignment: ExperimentAssignment? = nil) throws -> Bool {
+        let dropped = try !events.push(name, attrs, assignment: assignment)
         if dropped { internalMetrics.eventsDropped += 1 }
         tracer?.event(EventRecord(name: name, attrs: traced, dropped: dropped))
+        return !dropped
     }
 
-    private func pushEvent(_ name: String, _ attrs: [String: JSONValue], traced: [String: JSONValue]) throws {
+    @discardableResult
+    private func pushEvent(_ name: String, _ attrs: [String: JSONValue], traced: [String: JSONValue], assignment: ExperimentAssignment? = nil) throws -> Bool {
         let scalars = traced.compactMapValues { value -> WardxValue? in
             switch value {
             case .string(let text): return .string(text)
@@ -101,7 +114,7 @@ final class WardxCore {
             default: return nil
             }
         }
-        try pushEvent(name, attrs, traced: scalars)
+        return try pushEvent(name, attrs, traced: scalars, assignment: assignment)
     }
 
     func log(_ level: LogLevel, _ message: String, _ attrs: Dims?) throws {
@@ -174,13 +187,46 @@ final class WardxCore {
             ])
         ]
         if let value { payload["value"] = .number(value) }
-        try pushEvent("experiment.goal", payload, traced: payload)
+        try pushEvent("experiment.goal", payload, traced: payload, assignment: assignment)
     }
 
     func applyConfig(version: Int, values: [String: JSONValue], experiments definitions: [ExperimentDefinition]) throws {
         try configStore.applySnapshot(version: version, values: values, experiments: definitions)
+        let previous = experiments.activeFingerprints
         experiments.applySnapshot(configStore.experiments)
+        if !previous.isEmpty && events.count > 0 {
+            let dropped = events.removeAll { isObsolete($0, previous) }
+            internalMetrics.eventsDropped += Double(dropped)
+        }
         internalMetrics.configVersion = Double(version)
+    }
+
+    private func isObsolete(_ row: EventSample, _ previous: [String: String]) -> Bool {
+        if row.assignment?.exposed == false { return true }
+        let id: String?
+        switch row.name {
+        case "experiment.exposure": id = row.attrs?["experiment"]?.stringValue
+        case "experiment.goal": id = row.attrs?["experiments"]?.arrayValue?.first?["experiment"]?.stringValue
+        default: return false
+        }
+        guard let id, let fingerprint = previous[id] else { return false }
+        return fingerprint != experiments.activeFingerprints[id]
+    }
+
+    func filterSealedEvents(_ frame: inout Frame) {
+        guard let previous = frame.experimentFingerprints else { return }
+        let count = frame.events.count
+        frame.events.removeAll { isObsolete($0, previous) }
+        sealedDrops += count - frame.events.count
+        if count != frame.events.count { deliveryLost = true }
+    }
+
+    var hasPendingRetained: Bool { retained?.hasPending == true }
+
+    var hasUnsentData: Bool {
+        !pendingFrames.isEmpty || pendingLoss || events.count > 0 || logs.count > 0 || metrics.isDirty()
+            || internalMetrics.eventsDropped > 0 || internalMetrics.logsDropped > 0
+            || internalMetrics.cardinalityDropped > 0 || hasPendingRetained
     }
 
     private var hasActivity: Bool {
@@ -231,6 +277,12 @@ final class WardxCore {
         resumedAt = nil
         internalMetrics.eventsBuffered = Double(events.count)
         internalMetrics.logsBuffered = Double(logs.count)
+        if internalMetrics.eventsDropped > 0 || internalMetrics.logsDropped > 0 || internalMetrics.cardinalityDropped > 0 {
+            pendingLoss = true
+        }
+        // The sending flush already reported these drops.
+        internalMetrics.eventsDropped += Double(sealedDrops)
+        sealedDrops = 0
         var frame = FrameBuilder.build(
             seq: seq + 1,
             from: from,
@@ -241,47 +293,85 @@ final class WardxCore {
             internals: internalMetrics.snapshotAndReset()
         )
         FrameBuilder.shiftTime(&frame, by: clockOffsetMs ?? 0)
-        snapshotOpen = true
+        snapshotExperiments = experiments.activeFingerprints
+        snapshotEvents = frame.events
         return frame
     }
 
+    private func loseExposures(_ events: [EventSample]) {
+        for event in events where event.name == "experiment.exposure" { event.assignment?.exposed = false }
+    }
+
+    func loseFrames(_ frames: ArraySlice<Frame>) {
+        for frame in frames { loseExposures(frame.events) }
+    }
+
     func abandonSnapshot() {
-        snapshotOpen = false
+        loseExposures(snapshotEvents)
+        snapshotEvents = []
+        snapshotExperiments = nil
+        pendingLoss = true
     }
 
     func commitSnapshot(_ batch: FrameBatch) throws {
         guard batch.frames[0].seq == seq + 1 else { throw WardxError("snapshots must be completed in sequence") }
-        snapshotOpen = false
+        if batch.droppedEvents > 0 {
+            loseExposures(snapshotEvents)
+            for frame in batch.frames {
+                for event in frame.events where event.name == "experiment.exposure" { event.assignment?.exposed = true }
+            }
+        }
+        snapshotEvents = []
+        let previous = snapshotExperiments
+        snapshotExperiments = nil
         seq = batch.frames[batch.frames.count - 1].seq
         let capacity = settings.maxPendingFrames
         let overflow = max(0, pendingFrames.count + batch.frames.count - capacity)
+        if overflow > 0 || batch.droppedRows > 0 { pendingLoss = true }
         if overflow > 0 {
-            pendingFrames.removeFirst(min(overflow, pendingFrames.count))
+            let removed = min(overflow, pendingFrames.count)
+            loseFrames(pendingFrames.prefix(removed))
+            loseFrames(batch.frames.prefix(overflow - removed))
+            pendingFrames.removeFirst(removed)
             internalMetrics.framesFailed += Double(overflow)
         }
-        pendingFrames.append(contentsOf: batch.frames.suffix(capacity))
+        for var frame in batch.frames.suffix(capacity) {
+            if !frame.events.isEmpty, let previous, !previous.isEmpty { frame.experimentFingerprints = previous }
+            pendingFrames.append(frame)
+        }
     }
 
     /// Opens a retained flight stamped at the current aligned time. The caller must end it with
     /// `commitRetained` or `abortRetained` once the frames are delivered or lost. A snapshot that is
     /// still being split owns the next seq, so the flight waits for a later sync.
-    func captureRetainedFrames() throws -> FrameBatch? {
-        guard let retained, let offset = clockOffsetMs, !snapshotOpen, let metrics = retained.beginFlight() else { return nil }
+    func captureRetainedFrames(envelopeBytes: Int = 0) throws -> FrameBatch? {
+        guard let retained, let offset = clockOffsetMs, snapshotExperiments == nil,
+              let metrics = retained.beginFlight() else { return nil }
         let now = Clock.unixMs() + offset
         let frame = Frame(seq: seq + 1, from: now, to: now, counters: metrics.counters, distincts: metrics.distincts)
         let batch: FrameBatch
         do {
-            batch = try FrameBuilder.split(frame, maxFrameBytes: settings.maxFrameBytes, maxFrameRows: settings.maxEnvelopeItems)
+            batch = try FrameBuilder.split(frame, maxFrameBytes: settings.maxFrameBytes, maxFrameRows: settings.maxEnvelopeItems,
+                                           availableBytes: settings.maxEnvelopeBytes - envelopeBytes)
         } catch {
             retained.abortFlight()
             throw error
         }
+        if batch.droppedRows > 0 { deliveryLost = true }
         seq = batch.frames[batch.frames.count - 1].seq
         return batch
     }
 
+    func closeRetained() {
+        retained?.close()
+    }
+
     func saveRetained() {
         retained?.saveIfDirty()
+    }
+
+    func saveRemainingRetained(_ frames: ArraySlice<Frame>) {
+        retained!.saveRemaining(frames)
     }
 
     func commitRetained() {
@@ -313,12 +403,13 @@ final class WardxCore {
     }
 
     func takePendingFrames() -> [Frame] {
+        if pendingLoss { deliveryLost = true }
+        pendingLoss = false
         defer { pendingFrames = [] }
         return pendingFrames
     }
 
-    /// Returns the end index of the frames from `start` that fit one envelope; at least one frame
-    /// always goes, since each was already split within `maxFrameBytes`.
+    /// Returns start if the current metadata leaves too little room for the first frame.
     func envelopeEnd(_ frames: [Frame], start: Int, baseBytes: Int) -> Int {
         var end = start
         var items = 0
@@ -328,7 +419,7 @@ final class WardxCore {
             precondition(frame.wireBytes > 0, "pending frame has no measured size")
             let nextItems = items + frame.rowCount
             let nextBytes = bytes + frame.wireBytes + (end > start ? 1 : 0)
-            if end > start && (nextItems > settings.maxEnvelopeItems || nextBytes > settings.maxEnvelopeBytes) { break }
+            if nextItems > settings.maxEnvelopeItems || nextBytes > settings.maxEnvelopeBytes { break }
             items = nextItems
             bytes = nextBytes
             end += 1
@@ -345,7 +436,14 @@ final class WardxCore {
         internalMetrics.bytesCompressed += Double(compressed)
     }
 
+    func takeDeliveryLoss(preserve: Bool = false) -> Bool {
+        let lost = deliveryLost
+        if !preserve { deliveryLost = false }
+        return lost
+    }
+
     func recordSyncResult(ok: Bool, frames: Int, ms: Double) {
+        if !ok && frames > 0 { deliveryLost = true }
         internalMetrics.lastSyncMs = ms
         if ok { internalMetrics.framesSent += Double(frames) } else { internalMetrics.framesFailed += Double(max(frames, 1)) }
     }
@@ -356,6 +454,17 @@ final class WardxCore {
 
     func recordConfigVersion(_ version: Double) {
         internalMetrics.configVersion = version
+    }
+
+    // A cached rejected handle must still signal loss in each window where it is used.
+    private final class RejectedMetric: Counter, Gauge, Histogram, Distinct, @unchecked Sendable {
+        let drop: () -> Void
+        init(_ drop: @escaping () -> Void) { self.drop = drop }
+        func inc() { drop() }
+        func add(_ n: Double) { drop() }
+        func set(_ value: Double) { drop() }
+        func observe(_ value: Double, attrs: Dims?) { drop() }
+        func add(_ identifier: String) { drop() }
     }
 
     private func wrap<T>(_ series: AnyObject?, _ noop: T, _ traced: (T, any WardxTracer, Bool) -> T) -> T {

@@ -74,6 +74,27 @@ test('counter dimensions create independent series', () => {
   assert.equal(casual[2], 3);
 });
 
+test('series keys preserve dimension types and embedded separators regardless of key order', () => {
+  const metrics = registry();
+  const dims = [{ build: 1 }, { build: '1' }, { a: 'x\nb=y' }, { a: 'x', b: 'y' }];
+  assert.throws(() => metrics.counter('requests', { build: NaN }), /finite number/);
+  for (const value of dims) metrics.counter('requests', value).inc();
+  metrics.counter('requests', { b: 'y', a: 'x' }).inc();
+  assert.deepEqual(metrics.snapshotAndReset().counters, dims.map((value, i) => [
+    'requests', value, i === 3 ? 2 : 1
+  ]));
+});
+
+test('rejected series tracking stays bounded across snapshots and keeps active series', () => {
+  const metrics = registry({ maxSeriesPerMetric: 2 });
+  const active = metrics.counter('requests', { build: 0 });
+  for (let build = 1; build <= 10000; build++) metrics.counter('requests', { build }).inc();
+  metrics.snapshotAndReset();
+  assert.ok(metrics.rejected.size <= 2);
+  active.inc();
+  assert.deepEqual(metrics.snapshotAndReset().counters, [['requests', { build: 0 }, 1]]);
+});
+
 test('cardinality limit rejects new series without blocking', () => {
   let dropped = 0;
   const metrics = registry({

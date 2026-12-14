@@ -16,7 +16,7 @@ namespace Wardx
         readonly ISyncTransport _transport;
         readonly Func<long> _readRssBytes;
         readonly SdkIdentity _sdk;
-        readonly object _gate = new object();
+        readonly InstrumentationGate _gate;
         readonly object _lifecycleGate = new object();
         readonly SemaphoreSlim _syncLock = new SemaphoreSlim(1, 1);
         readonly object _syncQueueGate = new object();
@@ -29,13 +29,15 @@ namespace Wardx
         sealed class PendingSync
         {
             public SyncFlags Flags;
+            public bool? LossBeforeSharedBatch;
             public readonly TaskCompletionSource<bool> Completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
         readonly string _instanceId;
         readonly string _sessionId;
         Action _stopScheduler;
         bool _stopped;
-        Task _shutdownTask;
+        Task<bool> _shutdownTask;
+        bool _shutdownFinished;
         Dictionary<string, object> _attributes;
         string _configContext;
 
@@ -52,7 +54,8 @@ namespace Wardx
             Experiment = new ExperimentApi(this);
             if (!_enabled) return;
             _attributes = CopyAttributes(settings.Attributes ?? new Dictionary<string, object>());
-            _core = new WardxCore(settings);
+            _gate = new InstrumentationGate(settings.Tracer);
+            _core = new WardxCore(settings, settings.Tracer == null ? null : _gate);
             _transport = transport;
             _readRssBytes = readRssBytes ?? (() => 0);
             _sdk = sdk;
@@ -216,7 +219,7 @@ namespace Wardx
             return new TimerToken(endDims =>
             {
                 var duration = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
-                lock (_gate)
+                using (_gate.Enter())
                 {
                     _core.Histogram(name, Dimensions.Merge(dims, endDims)).Observe(duration);
                 }
@@ -232,19 +235,20 @@ namespace Wardx
         public void Event(string name, IReadOnlyDictionary<string, object> attrs = null)
         {
             if (!_enabled) return;
-            lock (_gate) _core.Event(name, attrs);
+            var copy = BufferedAttributes.Copy(attrs);
+            using (_gate.Enter()) _core.PushOwnedEvent(name, copy);
         }
 
         public void RetentionActivity(string userId, string channel = null)
         {
             if (!_enabled) return;
-            lock (_gate) _core.RetentionActivity(userId, channel);
+            using (_gate.Enter()) _core.RetentionActivity(userId, channel);
         }
 
         public void Conversion(string userId, string goal)
         {
             if (!_enabled) return;
-            lock (_gate) _core.Conversion(userId, goal);
+            using (_gate.Enter()) _core.Conversion(userId, goal);
         }
 
         public void Identify(string subjectId)
@@ -253,9 +257,18 @@ namespace Wardx
             lock (_gate) _core.Identify(subjectId);
         }
 
-        public Task FlushAsync()
+        /// <summary>Returns false if the sync fails or local telemetry was lost since the previous flush.</summary>
+        public Task<bool> FlushAsync()
         {
-            return EnqueueSync(new SyncFlags { Flush = true });
+            var flush = EnqueueSync(new SyncFlags { Flush = true });
+            if (ReferenceEquals(flush, _shutdownTask))
+            {
+                lock (_gate)
+                {
+                    if (_shutdownFinished && _core.HasUnsentData) return Task.FromResult(false);
+                }
+            }
+            return flush;
         }
 
         public Task ShutdownAsync()
@@ -268,21 +281,32 @@ namespace Wardx
             }
         }
 
-        async Task ShutdownCoreAsync()
+        async Task<bool> ShutdownCoreAsync()
         {
             _stopped = true;
             _stopScheduler?.Invoke();
             await SettleCurrentSync().ConfigureAwait(false);
             using (var finalFlush = new CancellationTokenSource(_settings.HttpTimeoutMs))
             {
+                bool delivered;
                 try
                 {
-                    await RunSync(new SyncFlags { Flush = true }, finalFlush.Token).ConfigureAwait(false);
+                    var flags = new SyncFlags { Flush = true };
+                    delivered = await RunSync(flags, finalFlush.Token).ConfigureAwait(false);
+                    // Bound late writes to one extra drain within the original shutdown deadline.
+                    bool drain;
+                    lock (_gate) drain = _core.HasUnsentData;
+                    if (drain) delivered &= await RunSync(flags, finalFlush.Token).ConfigureAwait(false);
                 }
                 finally
                 {
-                    lock (_gate) _core.SaveRetained();
+                    lock (_gate) _core.CloseRetained();
                     _transport.Close();
+                }
+                lock (_gate)
+                {
+                    _shutdownFinished = true;
+                    return delivered && !_core.HasUnsentData;
                 }
             }
         }
@@ -295,7 +319,7 @@ namespace Wardx
         public void Stop()
         {
             if (!_enabled) return;
-            lock (_gate) _core.SaveRetained();
+            lock (_gate) _core.CloseRetained();
             lock (_lifecycleGate)
             {
                 if (_stopped) return;
@@ -379,7 +403,8 @@ namespace Wardx
                         frame = _core.CaptureFrameIfDirty();
                     }
                     if (frame == null) return;
-                    var batch = FrameBuilder.SplitToMaxBytes(frame, _settings.MaxFrameBytes, _settings.MaxEnvelopeItems);
+                    var batch = FrameBuilder.SplitToMaxBytes(frame, _settings.MaxFrameBytes, _settings.MaxEnvelopeItems,
+                        _settings.MaxEnvelopeBytes - Json.Utf8ByteLength(BuildEnvelope()));
                     lock (_gate) _core.CommitSnapshot(batch);
                     _core.TraceSnapshot(batch);
                 }
@@ -407,14 +432,14 @@ namespace Wardx
             }
         }
 
-        internal Task EnqueueSync(SyncFlags flags)
+        internal Task<bool> EnqueueSync(SyncFlags flags)
         {
-            if (!_enabled) return Task.CompletedTask;
+            if (!_enabled) return Task.FromResult(true);
             PendingSync pending;
             Task previous;
             lock (_lifecycleGate)
             {
-                if (_stopped) return _shutdownTask ?? Task.CompletedTask;
+                if (_stopped) return _shutdownTask ?? Task.FromResult(false);
                 lock (_syncQueueGate)
                 {
                     if (_queuedSync != null)
@@ -435,6 +460,7 @@ namespace Wardx
 
         async Task RunQueuedSync(PendingSync pending, Task previous)
         {
+            var delivered = false;
             try
             {
                 await previous.ConfigureAwait(false);
@@ -444,7 +470,7 @@ namespace Wardx
                     _queuedSync = null;
                     flags = pending.Flags;
                 }
-                await RunBoundedSync(flags).ConfigureAwait(false);
+                delivered = await RunBoundedSync(flags).ConfigureAwait(false);
             }
             catch
             {
@@ -456,31 +482,28 @@ namespace Wardx
                 {
                     if (ReferenceEquals(_queuedSync, pending)) _queuedSync = null;
                 }
-                pending.Completion.TrySetResult(true);
+                pending.Completion.TrySetResult(delivered);
             }
         }
 
-        async Task RunBoundedSync(SyncFlags flags)
+        async Task<bool> RunBoundedSync(SyncFlags flags)
         {
             using (var timeout = new CancellationTokenSource(_settings.HttpTimeoutMs))
             {
-                await RunSync(flags, timeout.Token).ConfigureAwait(false);
+                return await RunSync(flags, timeout.Token).ConfigureAwait(false);
             }
         }
 
-        async Task RunSync(SyncFlags flags, CancellationToken transportToken)
+        async Task<bool> RunSync(SyncFlags flags, CancellationToken transportToken)
         {
             var acquired = false;
+            var delivered = false;
             try
             {
                 await _syncLock.WaitAsync(transportToken).ConfigureAwait(false);
                 acquired = true;
-                if (_stopped && !flags.Flush) return;
-                await SyncOnceInner(flags, transportToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                lock (_gate) _core.RecordSyncError();
+                if (_stopped && !flags.Flush) return false;
+                delivered = await SyncOnceInner(flags, transportToken).ConfigureAwait(false);
             }
             catch
             {
@@ -490,17 +513,31 @@ namespace Wardx
             {
                 if (acquired) _syncLock.Release();
             }
+            if (!flags.Flush) return delivered;
+            bool? earlierLoss;
+            lock (_syncQueueGate) earlierLoss = _queuedSync?.LossBeforeSharedBatch;
+            lock (_gate) return !_core.TakeDeliveryLoss(preserve: earlierLoss.HasValue) && earlierLoss != true && delivered;
         }
 
-        async Task SyncOnceInner(SyncFlags flags, CancellationToken transportToken)
+        // Only losses from the first shared batch onward belong to both flushes.
+        void MarkSharedBatch()
+        {
+            lock (_syncQueueGate)
+            {
+                if (_queuedSync?.Flags.Flush == true && !_queuedSync.LossBeforeSharedBatch.HasValue)
+                    _queuedSync.LossBeforeSharedBatch = _core.TakeDeliveryLoss();
+            }
+        }
+
+        async Task<bool> SyncOnceInner(SyncFlags flags, CancellationToken transportToken)
         {
             bool aligned;
             lock (_gate) aligned = _core.ClockAligned;
             var forced = flags.Flush || flags.Bootstrap;
-            if (!await SendPending(flags, !aligned || forced, transportToken).ConfigureAwait(false)) return;
-            if (aligned || !forced) return;
+            if (!await SendPending(flags, !aligned || forced, transportToken).ConfigureAwait(false)) return false;
+            if (aligned || !forced) return true;
             lock (_gate) aligned = _core.ClockAligned;
-            if (aligned) await SendPending(flags, false, transportToken).ConfigureAwait(false);
+            return aligned && await SendPending(flags, false, transportToken).ConfigureAwait(false);
         }
 
         async Task<bool> SendPending(SyncFlags flags, bool sendEmpty, CancellationToken transportToken)
@@ -513,33 +550,54 @@ namespace Wardx
                 await snapshot.ConfigureAwait(false);
             }
             List<Frame> frames;
-            lock (_gate) frames = _core.TakePendingFrames();
+            lock (_gate)
+            {
+                if (flags.Flush) MarkSharedBatch();
+                frames = _core.TakePendingFrames();
+            }
             var phase = flags.Bootstrap ? "bootstrap" : flags.Flush ? "flush" : "tick";
             if (sendEmpty || frames.Count > 0)
             {
                 var sent = await PostFrames(phase, frames, transportToken).ConfigureAwait(false);
                 if (!sent.Ok) return false;
             }
-            return await SendRetained(phase, transportToken).ConfigureAwait(false);
+            return await SendRetained(phase, flags.Flush, transportToken).ConfigureAwait(false);
         }
 
         /// <summary>
         /// Retained frames travel in their own envelopes after the regular ones, so they can never
-        /// take regular frames down with them. A permanent rejection drops the flight instead of
-        /// retrying it on every sync.
+        /// take regular frames down with them. Only a permanently rejected envelope is discarded.
         /// </summary>
-        async Task<bool> SendRetained(string phase, CancellationToken transportToken)
+        async Task<bool> SendRetained(string phase, bool flush, CancellationToken transportToken)
         {
             FrameBatch retained;
-            lock (_gate) retained = _core.CaptureRetainedFrames();
-            if (retained == null) return true;
-            _core.TraceSnapshot(retained);
+            if (_settings.RetainedPath == null) return true;
+            var envelopeBytes = Json.Utf8ByteLength(BuildEnvelope());
+            lock (_gate)
+            {
+                if (flush && _core.HasPendingRetained) MarkSharedBatch();
+                retained = _core.CaptureRetainedFrames(envelopeBytes);
+                if (retained == null) return !_core.HasPendingRetained;
+            }
             var settled = false;
             try
             {
-                var sent = await PostFrames(phase, retained.Frames, transportToken).ConfigureAwait(false);
-                settled = sent.Ok || IsPermanentRejection(sent.Status);
-                return sent.Ok;
+                _core.TraceSnapshot(retained);
+                var frames = retained.Frames;
+                var start = 0;
+                while (start < frames.Count)
+                {
+                    var sent = await PostEnvelope(phase, frames, start, transportToken).ConfigureAwait(false);
+                    if (!sent.Ok && !IsPermanentRejection(sent.Status)) return false;
+                    start = sent.End;
+                    settled = start == frames.Count;
+                    if (!settled)
+                    {
+                        lock (_gate) _core.SaveRemainingRetained(frames, start);
+                    }
+                    if (!sent.Ok) return false;
+                }
+                return true;
             }
             finally
             {
@@ -562,13 +620,23 @@ namespace Wardx
             do
             {
                 var sent = await PostEnvelope(phase, frames, start, transportToken).ConfigureAwait(false);
-                if (!sent.Ok) return (false, sent.Status);
+                if (sent.Oversized)
+                {
+                    lock (_gate) WardxCore.LoseFrames(frames, start, start + 1);
+                    start++;
+                    continue;
+                }
+                if (!sent.Ok)
+                {
+                    lock (_gate) WardxCore.LoseFrames(frames, start, frames.Count);
+                    return (false, sent.Status);
+                }
                 start = sent.End;
             } while (start < frames.Count);
             return (true, null);
         }
 
-        async Task<(bool Ok, int End, int? Status)> PostEnvelope(string phase, List<Frame> frames, int start, CancellationToken transportToken)
+        async Task<(bool Ok, int End, int? Status, bool Oversized)> PostEnvelope(string phase, List<Frame> frames, int start, CancellationToken transportToken)
         {
             var unsent = frames.Count - start;
             var count = unsent;
@@ -581,13 +649,20 @@ namespace Wardx
                 {
                     transportToken.ThrowIfCancellationRequested();
                     var envelope = BuildEnvelope();
-                    var baseBytes = Encoding.UTF8.GetByteCount(Json.Stringify(envelope));
+                    var baseBytes = Json.Utf8ByteLength(envelope);
                     var end = _core.EnvelopeEnd(frames, start, baseBytes);
+                    if (end == start && unsent > 0) return (null, 0, start);
+                    // Each response can invalidate evidence in the remaining envelopes.
+                    lock (_gate)
+                    {
+                        for (var i = start; i < end; i++) _core.FilterSealedEvents(frames[i]);
+                    }
                     var wireFrames = new List<object>(end - start);
                     for (var i = start; i < end; i++) wireFrames.Add(frames[i].ToWire());
                     envelope["frames"] = wireFrames;
                     var json = Json.Stringify(envelope);
                     var bytes = Encoding.UTF8.GetBytes(json);
+                    if (bytes.Length > _settings.MaxEnvelopeBytes) throw new InvalidOperationException("envelope exceeds maxEnvelopeBytes");
                     return (Gzip.Compress(bytes), bytes.Length, end);
                 }
 #if UNITY_WEBGL && !UNITY_EDITOR
@@ -595,6 +670,11 @@ namespace Wardx
 #else
                 var encoded = await Task.Run(Encode, transportToken).ConfigureAwait(false);
 #endif
+                if (encoded.Body == null)
+                {
+                    lock (_gate) _core.RecordSyncResult(false, 1, 0);
+                    return (false, start, null, true);
+                }
                 count = encoded.End - start;
                 var compressed = encoded.Body;
                 bytesUncompressed = encoded.Bytes;
@@ -613,36 +693,32 @@ namespace Wardx
                 {
                     lock (_gate) _core.RecordSyncResult(false, unsent, ms);
                     TraceSync(phase, count, bytesUncompressed, bytesCompressed, ms, false, result.Status, false);
-                    return (false, start, result.Status);
+                    return (false, encoded.End, result.Status, false);
                 }
+                bool applied;
+                int version;
                 lock (_gate)
                 {
-                    ApplyResponse(result.Text, sentAt, receivedAt);
+                    applied = ApplyResponse(result.Text, sentAt, receivedAt);
                     _core.RecordSyncResult(true, count, ms);
-                }
-                var applied = false;
-                int? version = null;
-                lock (_gate)
-                {
                     version = _core.ConfigStore.Version;
-                    applied = result.Text != null && result.Text.IndexOf("\"config\"", StringComparison.Ordinal) >= 0;
                 }
                 TraceSync(phase, count, bytesUncompressed, bytesCompressed, ms, true, result.Status, applied, version);
-                return (true, encoded.End, result.Status);
+                return (true, encoded.End, result.Status, false);
             }
             catch (OperationCanceledException)
             {
                 var ms = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
                 lock (_gate) _core.RecordSyncResult(false, unsent, ms);
                 TraceSync(phase, count, bytesUncompressed, bytesCompressed, ms, false, null, false);
-                return (false, start, null);
+                return (false, start, null, false);
             }
             catch
             {
                 var ms = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
                 lock (_gate) _core.RecordSyncResult(false, unsent, ms);
                 TraceSync(phase, count, bytesUncompressed, bytesCompressed, ms, false, null, false);
-                return (false, start, null);
+                return (false, start, null, false);
             }
         }
 
@@ -698,38 +774,42 @@ namespace Wardx
             return envelope;
         }
 
-        void ApplyResponse(string text, long sentAt, long receivedAt)
+        bool ApplyResponse(string text, long sentAt, long receivedAt)
         {
-            if (string.IsNullOrEmpty(text)) return;
-            JsonNode json;
-            try { json = Json.Parse(text); }
-            catch { return; }
-            if (json == null || !json.IsObject) return;
-            var ok = json["ok"];
-            if (ok == null || !ok.IsBool || !ok.BoolValue) return;
+            if (string.IsNullOrEmpty(text)) throw new InvalidOperationException("empty sync response");
+            var json = Json.Parse(text);
+            if (json["ok"]?.BoolValue != true) throw new InvalidOperationException("sync was not acknowledged");
             var serverTime = json["serverTime"];
             if (serverTime == null || serverTime.Type != JsonNode.Kind.Number)
             {
                 throw new InvalidOperationException("sync response is missing serverTime");
             }
+            var applied = ApplyConfig(json);
             _core.AlignClock((long)serverTime.NumberValue, sentAt, receivedAt);
             var versionNode = json["configVersion"];
             if (versionNode != null && versionNode.Type == JsonNode.Kind.Number)
             {
                 _core.RecordConfigVersion(versionNode.NumberValue);
             }
-            if (ApplyConfig(json) && _settings.ConfigPath != null) ConfigCache.Save(_settings.ConfigPath, text);
+            if (applied && _settings.ConfigPath != null) ConfigCache.Save(_settings.ConfigPath, text);
+            return applied;
         }
 
         bool ApplyConfig(JsonNode json)
         {
             var versionNode = json["configVersion"];
             var config = json["config"];
-            if (config == null || !config.IsObject || versionNode == null || versionNode.Type != JsonNode.Kind.Number) return false;
-            var valuesNode = config["values"];
-            var values = valuesNode != null && valuesNode.IsObject ? valuesNode.ObjectNative() : new Dictionary<string, object>();
-            _core.ApplyConfig((int)versionNode.NumberValue, values, ParseExperiments(config["experiments"]));
-            _configContext = json["configContext"]?.StringValue;
+            if (config == null) return false;
+            var context = json["configContext"]?.StringValue;
+            if (versionNode?.Type != JsonNode.Kind.Number || versionNode.NumberValue < 0 ||
+                versionNode.NumberValue > int.MaxValue || versionNode.NumberValue % 1 != 0 ||
+                context == null || context.Length != 16 || !System.Text.RegularExpressions.Regex.IsMatch(context, "^[0-9a-f]{16}$") ||
+                config["values"]?.IsObject != true || config["experiments"]?.Type != JsonNode.Kind.Array)
+            {
+                throw new InvalidOperationException("invalid config snapshot");
+            }
+            _core.ApplyConfig((int)versionNode.NumberValue, config["values"].ObjectNative(), ParseExperiments(config["experiments"]));
+            _configContext = context;
             return true;
         }
 
@@ -740,7 +820,7 @@ namespace Wardx
             try
             {
                 var json = Json.Parse(cached);
-                if (json != null && json.IsObject) ApplyConfig(json);
+                if (json["ok"]?.BoolValue == true) ApplyConfig(json);
             }
             catch (Exception error) when (error is FormatException || error is InvalidOperationException)
             {
@@ -751,10 +831,10 @@ namespace Wardx
         static List<ExperimentDefinition> ParseExperiments(JsonNode node)
         {
             var list = new List<ExperimentDefinition>();
-            if (node == null || node.Type != JsonNode.Kind.Array) return list;
             foreach (var item in node.ArrayValue)
             {
-                if (item == null || !item.IsObject) continue;
+                if (string.IsNullOrEmpty(item["id"]?.StringValue) || item["variants"]?.Type != JsonNode.Kind.Array ||
+                    item["variants"].ArrayValue.Count == 0) throw new InvalidOperationException("invalid experiment");
                 var experiment = new ExperimentDefinition
                 {
                     Id = item["id"] != null ? item["id"].StringValue : null,
@@ -794,7 +874,8 @@ namespace Wardx
 
         void TraceSync(string phase, int frames, int bytesUncompressed, int bytesCompressed, double ms, bool ok, int? status, bool applied, int? configVersion = null)
         {
-            TracerEmit.Sync(_settings.Tracer, new SyncRecord
+            if (_settings.Tracer == null) return;
+            TracerEmit.Sync(_gate, new SyncRecord
             {
                 Phase = phase,
                 Frames = frames,
@@ -811,34 +892,102 @@ namespace Wardx
         internal object ConfigGet(string key, object fallback, string subjectId)
         {
             if (!_enabled) return fallback;
-            lock (_gate) return _core.ConfigGet(key, fallback, subjectId);
+            using (_gate.Enter()) return _core.ConfigGet(key, fallback, subjectId);
         }
 
         internal T ConfigGet<T>(string key, T fallback, string subjectId)
         {
             if (!_enabled) return fallback;
-            lock (_gate) return _core.ConfigGet(key, fallback, subjectId);
+            using (_gate.Enter()) return _core.ConfigGet(key, fallback, subjectId);
         }
 
         internal void Goal(string name, string subjectId, object value)
         {
             if (!_enabled) return;
-            lock (_gate) _core.ExperimentGoal(name, subjectId, value);
+            using (_gate.Enter()) _core.ExperimentGoal(name, subjectId, value);
         }
 
         internal void WriteLog(string level, string message, IReadOnlyDictionary<string, object> attrs)
         {
             if (!_enabled) return;
-            lock (_gate) _core.WriteLog(level, message, attrs);
+            var copy = BufferedAttributes.Copy(attrs);
+            using (_gate.Enter()) _core.WriteOwnedLog(level, message, copy);
         }
+    }
+
+    // Measurements are serialized, but application callbacks can wait for another
+    // thread to flush. Invoke them only after releasing the core lock.
+    sealed class InstrumentationGate : TracerBase
+    {
+        readonly ITracer _tracer;
+        List<Action> _pending;
+        Task _traceTail = Task.CompletedTask;
+        int _depth;
+
+        internal InstrumentationGate(ITracer tracer) { _tracer = tracer; }
+
+        public Scope Enter()
+        {
+            Monitor.Enter(this);
+            _depth++;
+            return new Scope(this);
+        }
+
+        void Exit()
+        {
+            var callbacks = --_depth == 0 ? _pending : null;
+            if (callbacks != null) _pending = null;
+            Monitor.Exit(this);
+            if (callbacks != null)
+                foreach (var callback in callbacks) callback();
+        }
+
+        public readonly struct Scope : IDisposable
+        {
+            readonly InstrumentationGate _owner;
+            internal Scope(InstrumentationGate owner) { _owner = owner; }
+            public void Dispose() => _owner.Exit();
+        }
+
+        void Enqueue(Action callback)
+        {
+            if (_pending == null) _pending = new List<Action>();
+            _pending.Add(callback);
+        }
+
+        public override void Measure(MeasureRecord record) => Enqueue(() => _tracer.Measure(record));
+        public override void Event(EventRecord record) => Enqueue(() => _tracer.Event(record));
+        public override void Log(LogRecord record) => Enqueue(() => _tracer.Log(record));
+
+        // Frame and sync callbacks can synchronously wait on a new flush. Keep their
+        // ordering independent of both work queues, including retained frame traces.
+        void Dispatch(Action callback)
+        {
+#if UNITY_WEBGL && !UNITY_EDITOR
+            var scheduler = TaskScheduler.FromCurrentSynchronizationContext();
+#else
+            var scheduler = TaskScheduler.Default;
+#endif
+            lock (this)
+            {
+                _traceTail = _traceTail.ContinueWith(_ =>
+                {
+                    try { callback(); }
+                    catch (Exception) { /* Diagnostics cannot change delivery. */ }
+                }, CancellationToken.None, TaskContinuationOptions.None, scheduler);
+            }
+        }
+
+        public override void Frame(FrameRecord record) => Dispatch(() => _tracer.Frame(record));
+        public override void Sync(SyncRecord record) => Dispatch(() => _tracer.Sync(record));
     }
 
     sealed class LockedCounter : ICounter
     {
-        readonly object _gate;
+        readonly InstrumentationGate _gate;
         readonly ICounter _inner;
 
-        public LockedCounter(object gate, ICounter inner)
+        public LockedCounter(InstrumentationGate gate, ICounter inner)
         {
             _gate = gate;
             _inner = inner;
@@ -846,21 +995,21 @@ namespace Wardx
 
         public void Inc()
         {
-            lock (_gate) _inner.Inc();
+            using (_gate.Enter()) _inner.Inc();
         }
 
         public void Add(double n)
         {
-            lock (_gate) _inner.Add(n);
+            using (_gate.Enter()) _inner.Add(n);
         }
     }
 
     sealed class LockedGauge : IGauge
     {
-        readonly object _gate;
+        readonly InstrumentationGate _gate;
         readonly IGauge _inner;
 
-        public LockedGauge(object gate, IGauge inner)
+        public LockedGauge(InstrumentationGate gate, IGauge inner)
         {
             _gate = gate;
             _inner = inner;
@@ -868,16 +1017,16 @@ namespace Wardx
 
         public void Set(double value)
         {
-            lock (_gate) _inner.Set(value);
+            using (_gate.Enter()) _inner.Set(value);
         }
     }
 
     sealed class LockedHistogram : IHistogram
     {
-        readonly object _gate;
+        readonly InstrumentationGate _gate;
         readonly IHistogram _inner;
 
-        public LockedHistogram(object gate, IHistogram inner)
+        public LockedHistogram(InstrumentationGate gate, IHistogram inner)
         {
             _gate = gate;
             _inner = inner;
@@ -890,16 +1039,16 @@ namespace Wardx
 
         public void Observe(double value, IReadOnlyDictionary<string, object> attrs)
         {
-            lock (_gate) _inner.Observe(value, attrs);
+            using (_gate.Enter()) _inner.Observe(value, attrs);
         }
     }
 
     sealed class LockedDistinct : IDistinct
     {
-        readonly object _gate;
+        readonly InstrumentationGate _gate;
         readonly IDistinct _inner;
 
-        public LockedDistinct(object gate, IDistinct inner)
+        public LockedDistinct(InstrumentationGate gate, IDistinct inner)
         {
             _gate = gate;
             _inner = inner;
@@ -907,7 +1056,7 @@ namespace Wardx
 
         public void Add(string identifier)
         {
-            lock (_gate) _inner.Add(identifier);
+            using (_gate.Enter()) _inner.Add(identifier);
         }
     }
 

@@ -97,7 +97,7 @@ final class LifecycleObserver: @unchecked Sendable {
                 background.identifier = application.beginBackgroundTask { background.end(application) }
                 let flush = client.suspend()
                 Task { @MainActor in
-                    await flush.value
+                    _ = await flush.value
                     background.end(application)
                 }
             }

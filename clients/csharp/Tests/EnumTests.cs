@@ -26,7 +26,7 @@ namespace Wardx.Tests
 
         public static void Run()
         {
-            var transport = new MemoryTransport();
+            var transport = new MemoryTransport { Response = "{\"ok\":true,\"configVersion\":1}" };
             var client = new WardxClient(Fixtures.TestSettings(), transport, () => 0,
                 new SdkIdentity { Name = "wardx-csharp", Version = "test", Platform = "csharp", Os = "linux" });
             var dims = Dims.Of(Dimension.Mode, Mode.Ranked);

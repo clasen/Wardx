@@ -42,6 +42,7 @@ struct Frame {
     var events: [EventSample] = []
     var logs: [LogSample] = []
     var wireBytes = 0
+    var experimentFingerprints: [String: String]?
 
     var rowCount: Int {
         counters.count + gauges.count + histograms.count + distincts.count + events.count + logs.count
@@ -150,7 +151,7 @@ enum FrameBuilder {
         frame.gauges = frame.gauges.map {
             GaugeSample(name: $0.name, dims: $0.dims, value: $0.value, timestamp: $0.timestamp + offset)
         }
-        frame.events = frame.events.map { EventSample(time: $0.time + offset, name: $0.name, attrs: $0.attrs) }
+        frame.events = frame.events.map { EventSample(time: $0.time + offset, name: $0.name, attrs: $0.attrs, assignment: $0.assignment) }
         frame.logs = frame.logs.map {
             LogSample(time: $0.time + offset, level: $0.level, message: $0.message, attrs: $0.attrs)
         }
@@ -182,10 +183,10 @@ enum FrameBuilder {
 
     /// Splits one logical frame into physical frames within `maxFrameBytes` and `maxFrameRows`,
     /// with consecutive sequence numbers. A row that cannot fit even alone is dropped and counted.
-    static func split(_ frame: Frame, maxFrameBytes: Int, maxFrameRows: Int) throws -> FrameBatch {
+    static func split(_ frame: Frame, maxFrameBytes: Int, maxFrameRows: Int, availableBytes: Int = .max) throws -> FrameBatch {
         if maxFrameBytes < 1024 { throw WardxError("maxFrameBytes must be an integer at least 1024") }
         if maxFrameRows < 1 { throw WardxError("maxFrameRows must be an integer at least 1") }
-        var splitter = FrameSplitter(source: frame, maxFrameBytes: maxFrameBytes, maxFrameRows: maxFrameRows)
+        var splitter = FrameSplitter(source: frame, maxFrameBytes: min(maxFrameBytes, availableBytes), maxFrameRows: maxFrameRows)
         for row in frame.counters where !splitter.add(row, \.counters, Frame.wire(row)) { splitter.batch.droppedCounters += 1 }
         for row in frame.gauges where !splitter.add(row, \.gauges, Frame.wire(row)) { splitter.batch.droppedGauges += 1 }
         for row in frame.histograms where !splitter.add(row, \.histograms, Frame.wire(row)) { splitter.batch.droppedHistograms += 1 }

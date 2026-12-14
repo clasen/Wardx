@@ -55,6 +55,23 @@ struct SettingsTests {
 }
 
 struct MetricsTests {
+    @Test func typedDimensionsPreserveSeriesAndIgnoreKeyOrder() throws {
+        let core = WardxCore(settings: try testSettings())
+        let dimensions: [Dims] = [["n": 1], ["n": "1"], ["a": "x\nb=y"], ["a": "x", "b": "y"], ["b": "y", "a": "x"]]
+        for dims in dimensions { try core.counter("typed", dims).inc() }
+        let rows = try core.snapshotFrame().frames[0].counters.filter { $0.name == "typed" }
+        #expect(rows.map(\.value).sorted() == [1, 1, 1, 2])
+    }
+
+    @Test func rejectionHistoryIsBounded() throws {
+        let core = WardxCore(settings: try testSettings { $0.maxSeriesPerMetric = 2 })
+        for n in 1...99 { try core.counter("q", ["n": WardxValue(n)]).inc() }
+        try core.counter("q", ["n": 99]).inc()
+        #expect(core.internalMetrics.cardinalityDropped == 97)
+        try core.counter("q", ["n": 3]).inc()
+        #expect(core.internalMetrics.cardinalityDropped == 98)
+    }
+
     @Test func seriesAccumulateAndReset() throws {
         let core = WardxCore(settings: try testSettings())
         let counter = try core.counter("requests", ["route": "/a"])
@@ -151,6 +168,20 @@ struct MetricsTests {
 }
 
 struct ExperimentTests {
+    @Test func obsoleteEvidenceDoesNotDiscardUnrelatedEvents() throws {
+        let core = WardxCore(settings: try testSettings())
+        let values = ["message.delayMs": JSONValue.number(1000)]
+        try core.applyConfig(version: 1, values: values, experiments: [messageDelay()])
+        _ = try core.configGet("message.delayMs", subjectId: "subject")
+        try core.experimentGoal("message.sent", subjectId: "subject", value: nil)
+        try core.event("purchase", nil)
+        try core.applyConfig(version: 2, values: values, experiments: [messageDelay()])
+        #expect(core.internalMetrics.eventsDropped == 0)
+        try core.applyConfig(version: 3, values: values, experiments: [])
+        #expect(core.internalMetrics.eventsDropped == 2)
+        #expect(try events(core.snapshotFrame()).map(\.name) == ["purchase"])
+    }
+
     @Test func assignmentIsDeterministicAndHonorsAllocation() throws {
         let experiment = messageDelay()
         #expect(try Experiments.assignVariant(experiment, subjectId: "user-1")?.key == Experiments.assignVariant(experiment, subjectId: "user-1")?.key)

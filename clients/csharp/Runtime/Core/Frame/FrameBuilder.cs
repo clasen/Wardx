@@ -14,6 +14,7 @@ namespace Wardx
         public List<EventSample> Events = new List<EventSample>();
         public List<LogSample> Logs = new List<LogSample>();
         internal int WireBytes;
+        internal Dictionary<string, string> ExperimentFingerprints;
 
         internal int RowCount => Counters.Count
             + Gauges.Count
@@ -209,7 +210,7 @@ namespace Wardx
             for (var i = 0; i < frame.Events.Count; i++)
             {
                 var row = frame.Events[i];
-                frame.Events[i] = new EventSample(row.Time + offsetMs, row.Name, row.Attrs);
+                frame.Events[i] = new EventSample(row.Time + offsetMs, row.Name, row.Attrs, row.Assignment);
             }
             for (var i = 0; i < frame.Logs.Count; i++)
             {
@@ -264,6 +265,11 @@ namespace Wardx
 
         public static FrameBatch SplitToMaxBytes(Frame frame, int maxFrameBytes, int maxFrameRows)
         {
+            return SplitToMaxBytes(frame, maxFrameBytes, maxFrameRows, maxFrameBytes);
+        }
+
+        internal static FrameBatch SplitToMaxBytes(Frame frame, int maxFrameBytes, int maxFrameRows, int availableBytes)
+        {
             if (maxFrameBytes < 1024)
             {
                 throw new System.ArgumentException("maxFrameBytes must be an integer at least 1024");
@@ -272,7 +278,7 @@ namespace Wardx
             {
                 throw new System.ArgumentException("maxFrameRows must be an integer at least 1");
             }
-            var splitter = new FrameSplitter(frame, maxFrameBytes, maxFrameRows);
+            var splitter = new FrameSplitter(frame, System.Math.Min(maxFrameBytes, availableBytes), maxFrameRows);
             foreach (var row in frame.Counters) splitter.AddCounter(row);
             foreach (var row in frame.Gauges) splitter.AddGauge(row);
             foreach (var row in frame.Histograms) splitter.AddHistogram(row);

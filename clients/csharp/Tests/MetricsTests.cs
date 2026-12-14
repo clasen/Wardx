@@ -32,6 +32,17 @@ namespace Wardx.Tests
             metrics3.Counter("q", Dims.Of("n", 3)).Inc();
             AssertX.Equal(2, metrics3.SnapshotAndReset().Counters.Count, "cap 2");
             AssertX.Equal(1, dropped, "one drop");
+            for (var n = 4; n < 100; n++) metrics3.Counter("q", Dims.Of("n", n)).Inc();
+            metrics3.Counter("q", Dims.Of("n", 3)).Inc();
+            AssertX.Equal(98, dropped, "an evicted rejection is counted again");
+
+            var typed = Registry();
+            typed.Counter("typed", Dims.Of("n", 1)).Inc();
+            typed.Counter("typed", Dims.Of("n", "1")).Inc();
+            typed.Counter("typed", Dims.Of("a", "x\nb=y")).Inc();
+            typed.Counter("typed", Dims.Of("a", "x", "b", "y")).Inc();
+            typed.Counter("typed", Dims.Of("b", "y", "a", "x")).Inc();
+            AssertX.Equal(4, typed.SnapshotAndReset().Counters.Count, "typed and escaped dimension keys");
 
             var dropped2 = 0;
             var limited = new MetricsRegistry(1000, 1, 4, new double[] { 10, 25 }, () => dropped2++);

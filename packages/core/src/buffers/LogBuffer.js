@@ -1,3 +1,4 @@
+import { copyAttrs } from './EventBuffer.js';
 import { LOG_RANK } from '../protocol.js';
 
 export class LogBuffer {
@@ -20,7 +21,9 @@ export class LogBuffer {
     if (typeof message !== 'string' || message.length === 0) {
       throw new Error('log message must be a non-empty string');
     }
-    const entry = [Date.now(), level, message, attrs ?? null];
+    const copy = copyAttrs(attrs);
+    if (copy === undefined) return false;
+    const entry = [Date.now(), level, message, copy];
     if (this.buf.length < this.max) {
       this.buf.push(entry);
       return true;

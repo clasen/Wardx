@@ -16,7 +16,8 @@ namespace Wardx
         readonly Dictionary<string, Dictionary<string, Gauge>> _gaugesByName = new Dictionary<string, Dictionary<string, Gauge>>();
         readonly Dictionary<string, Dictionary<string, Histogram>> _histogramsByName = new Dictionary<string, Dictionary<string, Histogram>>();
         readonly Dictionary<string, Dictionary<string, HyperLogLog>> _distinctsByName = new Dictionary<string, Dictionary<string, HyperLogLog>>();
-        readonly HashSet<string> _rejected = new HashSet<string>();
+        readonly HashSet<ulong> _rejected = new HashSet<ulong>();
+        readonly Queue<ulong> _rejectionOrder = new Queue<ulong>();
 
         public MetricsRegistry(
             int maxSeriesPerMetric,
@@ -194,13 +195,10 @@ namespace Wardx
         {
             Dimensions.AssertMetricName(name);
             var checkedDims = Dimensions.Validate(dims, _maxDimensionKeys, _maxDimensionValueLength);
-            var key = Dimensions.DimKey(checkedDims.IsOk ? checkedDims.Dims : dims);
-            var rejectKey = kindPrefix + "\0" + name + "\0" + key;
-            if (_rejected.Contains(rejectKey)) return null;
+            var key = Dimensions.DimKey(checkedDims.IsOk ? checkedDims.Dims : EnumNames.Normalize(dims));
             if (!checkedDims.IsOk)
             {
-                _rejected.Add(rejectKey);
-                _onCardinalityDropped();
+                Reject(kindPrefix, name, key);
                 return null;
             }
             if (!kindMap.TryGetValue(name, out var byKey))
@@ -211,13 +209,21 @@ namespace Wardx
             if (byKey.TryGetValue(key, out var series)) return series;
             if (byKey.Count >= _maxSeriesPerMetric)
             {
-                _rejected.Add(rejectKey);
-                _onCardinalityDropped();
+                Reject(kindPrefix, name, key);
                 return null;
             }
             series = factory(checkedDims.Dims);
             byKey[key] = series;
             return series;
+        }
+
+        void Reject(char kind, string name, string key)
+        {
+            var fingerprint = Hash.SubjectHash64(kind.ToString(), name + "\0" + key);
+            if (!_rejected.Add(fingerprint)) return;
+            if (_rejectionOrder.Count >= _maxSeriesPerMetric) _rejected.Remove(_rejectionOrder.Dequeue());
+            _rejectionOrder.Enqueue(fingerprint);
+            _onCardinalityDropped();
         }
 
         static void AssertBuckets(double[] buckets)

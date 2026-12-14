@@ -255,6 +255,26 @@ test('experiment state is FIFO bounded, hashed, and permits exposure after evict
   assert.equal(exposures.length, 4);
 });
 
+test('config changes keep buffered exposures and goals for unchanged experiments', () => {
+  const core = new WardxCore(testSettings());
+  const retired = {
+    ...experiment, id: 'other', goalMetric: 'other.goal',
+    variants: [{ key: 'a', weight: 1, values: { other: true } }]
+  };
+  const values = { 'message.delayMs': 1000, other: false };
+  core.applyConfig(1, { values, experiments: [experiment, retired] });
+  core.identify('subject');
+  core.configGet('other', false);
+  core.experimentGoal('other.goal');
+  core.configGet('message.delayMs', 0);
+  core.experimentGoal('message.sent');
+  core.applyConfig(2, { values, experiments: [structuredClone(experiment)] });
+  const events = core.snapshotFrame().frames.flatMap((frame) => frame.events);
+  assert.deepEqual(events.map((row) => row[1]), ['experiment.exposure', 'experiment.goal']);
+  assert.equal(events[0][2].experiment, experiment.id);
+  assert.equal(events[1][2].metric, experiment.goalMetric);
+});
+
 test('snapshot removal, disablement, and definition changes clear assignment state', () => {
   const core = new WardxCore(testSettings());
   const expose = (candidate, version) => {

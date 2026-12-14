@@ -85,7 +85,8 @@ export class ExperimentResolver {
       state = { assignments: new Map() };
       this.stateBySubject.set(subject, state);
     }
-    if (state.assignments.has(experiment.id)) return state.assignments.get(experiment.id);
+    const known = state.assignments.get(experiment.id);
+    if (known?.exposed) return known;
     const assignment = {
       experiment: experiment.id,
       variant: variant.key,
@@ -117,15 +118,20 @@ export class ExperimentResolver {
     return remoteValue;
   }
 
+  _assignmentForExposure(payload) {
+    return this.stateBySubject.get(payload.subject).assignments.get(payload.experiment);
+  }
+
   _expose(assignment, subjectId) {
     if (assignment.exposed) return;
     assignment.exposed = true;
     const hashed = this.hashSubject(subjectId);
-    this.onExposure({
+    const accepted = this.onExposure({
       experiment: assignment.experiment,
       variant: assignment.variant,
       subject: hashed
     });
+    if (accepted === false) assignment.exposed = false;
   }
 
   exposedAssignmentForGoal(subjectId, goalMetric) {

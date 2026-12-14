@@ -22,7 +22,7 @@ public enum SdkDefaults {
     // Swift and C# only: retained metrics have no Node counterpart.
     public static let maxRetainedSeries = 64
 
-    public static let version = "0.2.0"
+    public static let version = "0.3.0"
 }
 
 public struct WardxError: Error, CustomStringConvertible, Equatable {
