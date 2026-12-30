@@ -7,8 +7,8 @@
   },
   "scripts": {
     "test": "pnpm run test:js",
-    "lint": "eslint .",
-    "typecheck": "tsc -p tsconfig.types.json",
+    "lint": "bun lint --no-script",
+    "typecheck": "bun check --no-script -p tsconfig.types.json",
     "test:js": "node --test packages/core/test/*.test.js packages/node/test/*.test.js packages/server/test/*.test.js",
     "test:black-box": "node --test packages/server/test/black-box.test.js",
     "test:csharp": "dotnet run --project clients/csharp/Tests/Wardx.Tests.csproj && node packages/server/test/csharp-interop.mjs",
@@ -31,7 +31,6 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@wardx/core": "workspace:*",
-    "eslint": "^10.15.0",
     "typescript": "^7.0.2",
     "wardx": "workspace:*"
   },
